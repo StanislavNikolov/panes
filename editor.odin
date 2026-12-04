@@ -152,6 +152,11 @@ load :: proc(e: ^Editor, path: string) {
 		say(e, true, "Can't read %s: %v", path, err)
 		return
 	}
+	// A NUL near the start: not text, and editing it would break it.
+	if slice.contains(data[:min(len(data), 8000)], 0) {
+		say(e, true, "Not a text file: %s", path)
+		return
+	}
 	clear_changes(&e.undo)
 	clear_changes(&e.redo)
 	clear(&e.text)
@@ -165,6 +170,8 @@ load :: proc(e: ^Editor, path: string) {
 	delete(e.dir)
 	e.dir = strings.clone(filepath.dir(p))
 	e.cur, e.want, e.top, e.top_to, e.left, e.saved = 0, 0, 0, 0, 0, 0
+	e.mode = .Normal
+	clear(&e.keys)
 	e.indent = detect_indent(e)
 	if err != nil do say(e, false, "\"%s\" [New]", path)
 	else do say(e, false, "\"%s\" %dL, %dB", path, len(e.lines), len(data))

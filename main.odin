@@ -157,6 +157,7 @@ frame :: proc() {
 	if len(windows) == 0 {
 		ui.draw_text_in(view, "No windows. ⌘N opens one.", ui.text_style(.Body), t.text_muted, .Center)
 	}
+	if path, ok := finder_ui(); ok do open_file(path)
 	// A click moved the focus mid-frame, after some windows were drawn, or
 	// wants a scroll that the next layout does: that frame has to come.
 	if follow || focused != drawn do ui.request_redraw()
@@ -215,6 +216,19 @@ open_window :: proc(at: ^Node, kind: Kind, edit := false) {
 	append(&windows, w)
 	attach(w, at, kind, true)
 	focused, follow = w, true
+}
+
+// Opens path in the focused editor if it has nothing unsaved, else in a new
+// editor beside the focused window.
+open_file :: proc(path: string) {
+	if focused != nil {
+		if e, ok := focused.pane.(^Editor); ok && !modified(e) {
+			load(e, path)
+			return
+		}
+	}
+	open_window(focused if focused != nil else top_level(focused), .Row, edit = true)
+	load(focused.pane.(^Editor), path)
 }
 
 close_window :: proc(w: ^Node) {
@@ -305,6 +319,8 @@ leaves :: proc(n: ^Node, out: ^[dynamic]^Node) {
 
 keys :: proc() {
 	for w in windows do if !w.closing && pane_gone(w.pane) do close_window(w) // its shell exited, or :q
+	if ui.shortcut(.P) do finder_open(pane_cwd(focused.pane) if focused != nil else "")
+	if finder.open do return // its typing is its own
 	if ui.shortcut(.O) || overview && (ui.key_pressed(.escape) || ui.key_pressed(.enter)) do toggle_overview()
 	if ui.shortcut(.N) do open_window(top_level(focused), .Row)
 	// ⌘+ (with or without Shift: the key is =), ⌘- and ⌘0 size the text of
@@ -602,6 +618,7 @@ top_bar :: proc() {
 		if ui.icon_button(.Plus, "New window  ⌘N") do open_window(top_level(focused), .Row)
 		if ui.icon_button(.Split, "Split right  ⌘D") && focused != nil do open_window(focused, .Row)
 		if ui.icon_button(.Split_Down, "Split down  ⇧⌘D") && focused != nil do open_window(focused, .Column)
+		if ui.icon_button(.Search, "Open a file  ⌘P") do finder_open(pane_cwd(focused.pane) if focused != nil else "")
 		if ui.icon_button(.Pencil, "Edit  ⌘E") do open_window(focused if focused != nil else top_level(focused), .Row, edit = true)
 		if ui.icon_button(.Close, "Close  ⌘W") && focused != nil do close_window(focused)
 		ui.space(8)
