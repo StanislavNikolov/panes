@@ -1492,7 +1492,9 @@ editor_draw :: proc(e: ^Editor, body: ui.Rect, z, radius: f32, focused, pressed:
 		if e.mode == .Visual_Line do sel_from, sel_to = line_start(e, line_of(e, sel_from)), line_end(e, line_of(e, sel_to - 1)) + 1
 	}
 	cur_line := line_of(e, e.cur)
-	ui.push_clip({body.x, body.y, body.w, status.y - body.y})
+	// Lines slide under the top edge of the text, not into the padding above
+	// it: there a line would vanish while it still shows.
+	ui.push_clip({body.x, text.y, body.w, status.y - text.y})
 	first := max(int(e.top), 0)
 	for l := first; l <= last_line(e); l += 1 {
 		y := text.y + (f32(l) - e.top) * lh
