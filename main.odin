@@ -101,7 +101,7 @@ move: struct {
 }
 
 main :: proc() {
-	ui.run("Panes", frame, 1440, 900, init, unified_titlebar = true)
+	ui.run("Panes", frame, 1440, 900, init, unified_titlebar = true, titlebar_height = BAR_H)
 }
 
 init :: proc() {
