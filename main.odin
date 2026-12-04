@@ -761,12 +761,16 @@ scaled :: proc(st: ui.Text_Style, z: f32) -> ui.Text_Style {
 spring :: proc(s: ^Spring, stiffness, damping: f32) {
 	if s.x == s.to && s.v == 0 do return
 	ui.request_redraw()
+	before := s.x
 	for dt := ui.ctx.dt; dt > 0; dt -= 1.0 / 240 {
 		h := min(dt, 1.0 / 240)
 		s.v += (stiffness * (s.to - s.x) - damping * s.v) * h
 		s.x += s.v * h
 	}
-	if abs(s.to - s.x) < 0.002 && abs(s.v) < 0.02 do s^ = {x = s.to, to = s.to}
+	// Far from 0 an f32 can't take the tiny steps of the last stretch: x stops
+	// short of to, and would ask for frames forever.
+	stuck := s.x == before && ui.ctx.dt > 0 && abs(s.to - s.x) < 1
+	if stuck || abs(s.to - s.x) < 0.002 && abs(s.v) < 0.02 do s^ = {x = s.to, to = s.to}
 }
 
 aim :: proc(s: ^[4]Spring, r: ui.Rect, snap: bool) {
