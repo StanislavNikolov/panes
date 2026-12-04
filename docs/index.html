@@ -101,6 +101,7 @@
 
 	/* Features */
 	section { padding: 72px 0; }
+	[id] { scroll-margin-top: 56px; } /* under the sticky bar */
 	.eyebrow { font: 600 13px/1 var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent-hi); margin: 0 0 14px; }
 	h2 { margin: 0; font-size: clamp(30px, 4vw, 42px); line-height: 1.12; letter-spacing: -0.025em; font-weight: 700; }
 	.lede { color: var(--muted); font-size: 18px; margin: 16px 0 0; }
@@ -189,7 +190,7 @@
 			<stop offset="1" stop-color="#dcdef5"/>
 		</linearGradient>
 		<clipPath id="icon-clip"><rect width="1024" height="1024" rx="230"/></clipPath>
-		<symbol id="icon" viewBox="0 0 1024 1024">
+		<symbol id="i-icon" viewBox="0 0 1024 1024">
 			<g clip-path="url(#icon-clip)">
 				<rect width="1024" height="1024" fill="url(#icon-bg)"/>
 				<rect x="-60" y="262" width="300" height="500" rx="44" fill="#b3b5ff" opacity="0.55"/>
@@ -199,10 +200,10 @@
 				<rect x="478" y="446" width="100" height="36" rx="10" fill="#5658d6"/>
 			</g>
 		</symbol>
-		<symbol id="github" viewBox="0 0 16 16">
+		<symbol id="i-github" viewBox="0 0 16 16">
 			<path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
 		</symbol>
-		<symbol id="download" viewBox="0 0 24 24">
+		<symbol id="i-download" viewBox="0 0 24 24">
 			<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/>
 		</symbol>
 	</defs>
@@ -210,12 +211,12 @@
 
 <header class="bar">
 	<div class="wrap">
-		<a class="brand" href="#"><svg><use href="#icon"/></svg>Panes</a>
+		<a class="brand" href="#"><svg><use href="#i-icon"/></svg>Panes</a>
 		<nav>
 			<a href="#features">Features</a>
 			<a href="#shortcuts">Shortcuts</a>
 			<a href="#download">Download</a>
-			<a class="gh" href="https://github.com/StanislavNikolov/panes"><svg><use href="#github"/></svg>GitHub</a>
+			<a class="gh" href="https://github.com/StanislavNikolov/panes"><svg><use href="#i-github"/></svg>GitHub</a>
 		</nav>
 	</div>
 </header>
@@ -223,12 +224,12 @@
 <main>
 	<div class="hero">
 		<div class="wrap">
-			<svg class="logo" role="img" aria-label="The Panes icon"><use href="#icon"/></svg>
+			<svg class="logo" role="img" aria-label="The Panes icon"><use href="#i-icon"/></svg>
 			<h1>Panes</h1>
 			<p class="tagline">A <strong>scrolling, tiling terminal</strong> for macOS. Open as many windows as you like: they sit side by side on a strip that scrolls, instead of getting squeezed into one screen.</p>
 			<div class="cta">
-				<a class="button primary" href="https://github.com/StanislavNikolov/panes/releases/latest/download/Panes.dmg"><svg><use href="#download"/></svg>Download for macOS</a>
-				<a class="button" href="https://github.com/StanislavNikolov/panes"><svg><use href="#github"/></svg>View on GitHub</a>
+				<a class="button primary" href="https://github.com/StanislavNikolov/panes/releases/latest/download/Panes.dmg"><svg><use href="#i-download"/></svg>Download for macOS</a>
+				<a class="button" href="https://github.com/StanislavNikolov/panes"><svg><use href="#i-github"/></svg>View on GitHub</a>
 			</div>
 			<p class="fine">macOS 14 or later · Apple Silicon · 3.5 MB</p>
 			<div class="screen">
@@ -351,12 +352,12 @@
 
 	<section class="download" id="download">
 		<div class="wrap">
-			<svg class="logo" role="img" aria-label="The Panes icon"><use href="#icon"/></svg>
+			<svg class="logo" role="img" aria-label="The Panes icon"><use href="#i-icon"/></svg>
 			<h2>Get Panes</h2>
 			<p class="lede">For Macs with Apple Silicon, on macOS 14 Sonoma or later.</p>
 			<div class="cta">
-				<a class="button primary" href="https://github.com/StanislavNikolov/panes/releases/latest/download/Panes.dmg"><svg><use href="#download"/></svg>Download Panes.dmg</a>
-				<a class="button" href="https://github.com/StanislavNikolov/panes"><svg><use href="#github"/></svg>Source on GitHub</a>
+				<a class="button primary" href="https://github.com/StanislavNikolov/panes/releases/latest/download/Panes.dmg"><svg><use href="#i-download"/></svg>Download Panes.dmg</a>
+				<a class="button" href="https://github.com/StanislavNikolov/panes"><svg><use href="#i-github"/></svg>Source on GitHub</a>
 			</div>
 			<div class="steps">
 				<h3>Opening it the first time</h3>
