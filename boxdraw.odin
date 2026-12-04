@@ -33,20 +33,19 @@ draw_cell_shape :: proc(r: rune, c: ui.Rect, color: ui.Color) -> bool {
 	fill :: proc(x0, y0, x1, y1: f32, color: ui.Color) { ui.draw_rect({x0, y0, x1 - x0, y1 - y0}, color) }
 
 	if r >= 0x2580 { // blocks: eighths, halves, shades and quadrants
-		ex :: proc(x0, w: f32, n: int) -> f32 { return math.round((x0 + w * f32(n) / 8) * ui.ctx.scale) / ui.ctx.scale }
-		ey :: ex
+		ex :: proc(x0, w: f32, n: int) -> f32 { return math.round((x0 + w * f32(n) / 8) * ui.ctx.scale) / ui.ctx.scale } // n eighths along, in whole pixels
 		switch r {
-		case 0x2580:           fill(x0, y0, x1, ey(y0, h, 4), color)
-		case 0x2581..=0x2588:  fill(x0, ey(y0, h, 8 - int(r - 0x2580)), x1, y1, color)
+		case 0x2580:           fill(x0, y0, x1, ex(y0, h, 4), color)
+		case 0x2581..=0x2588:  fill(x0, ex(y0, h, 8 - int(r - 0x2580)), x1, y1, color)
 		case 0x2589..=0x258F:  fill(x0, y0, ex(x0, w, int(0x2590 - r)), y1, color)
 		case 0x2590:           fill(ex(x0, w, 4), y0, x1, y1, color)
 		case 0x2591..=0x2593:  fill(x0, y0, x1, y1, ui.alpha(color, f32(r - 0x2590) / 4))
-		case 0x2594:           fill(x0, y0, x1, ey(y0, h, 1), color)
+		case 0x2594:           fill(x0, y0, x1, ex(y0, h, 1), color)
 		case 0x2595:           fill(ex(x0, w, 7), y0, x1, y1, color)
 		case: // quadrants: 1 upper left, 2 upper right, 4 lower left, 8 lower right
 			QUAD := [10]u8{4, 8, 1, 1 | 4 | 8, 1 | 8, 1 | 2 | 4, 1 | 2 | 8, 2, 2 | 4, 2 | 4 | 8}
 			q := QUAD[r - 0x2596]
-			mx, my := ex(x0, w, 4), ey(y0, h, 4)
+			mx, my := ex(x0, w, 4), ex(y0, h, 4)
 			if q & 1 != 0 do fill(x0, y0, mx, my, color)
 			if q & 2 != 0 do fill(mx, y0, x1, my, color)
 			if q & 4 != 0 do fill(x0, my, mx, y1, color)
