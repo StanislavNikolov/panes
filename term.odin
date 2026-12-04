@@ -322,7 +322,24 @@ term_key :: proc(t: ^Term, key: glass.Key, mods: glass.Modifiers, repeat: bool) 
 	return true
 }
 
-term_text :: proc(t: ^Term, text: []u8) { term_send(t, text) }
+// This frame's typing, in order: keys the terminal encodes, and the text
+// of the others.
+term_keys :: proc(t: ^Term) {
+	typed := false
+	for &e in ui.ctx.keys { // F12 stays frost's: its frame-time overlay
+		if e.key == .f12 || .Super in e.modifiers do continue
+		if e.key != .none && term_key(t, e.key, e.modifiers, e.repeat) {
+			ui.consume(&e)
+			typed = true
+		} else if e.char != 0 {
+			buf, n := utf8.encode_rune(e.char)
+			term_send(t, buf[:n])
+			ui.consume(&e)
+			typed = true
+		}
+	}
+	if typed do term_unselect(t) // typing replaces what was selected, as in Ghostty
+}
 
 // Sends pasted text, made safe and bracketed if the program asked for it.
 // The text is changed in place: control bytes that could run commands become spaces.

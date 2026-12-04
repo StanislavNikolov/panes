@@ -3,7 +3,8 @@ package panes
 /*
 A scrolling tiling window system of live terminals.
 
-Each window runs a shell (term.odin). Windows are leaves of a split tree: a
+Each window holds a pane (pane.odin): a shell (term.odin) or a text editor
+(editor.odin). Windows are leaves of a split tree: a
 Row puts its children side by side, a Column stacks them. The root is a Row,
 and it is a carousel: every window is 100 columns wide, and when they do not fit the strip scrolls sideways
 instead of squeezing them. When they do fit, they stretch to fill the width.
@@ -47,7 +48,7 @@ Node :: struct {
 	cell:     [4]Spring, // its place in the overview, on screen
 	life:     Spring,    // 0 -> 1 when it opens, back to 0 when it closes
 	closing:  bool,
-	term:     ^Term,
+	pane:     Pane,
 }
 
 Spring :: struct { x, v, to: f32 }
@@ -136,7 +137,7 @@ frame :: proc() {
 	#reverse for w, i in windows {
 		if w.closing && w.life.x == 0 {
 			ordered_remove(&windows, i)
-			term_free(w.term)
+			pane_free(w.pane)
 			free(w)
 			continue
 		}
@@ -202,14 +203,14 @@ layout :: proc(n: ^Node, r: ui.Rect) {
 	}
 }
 
-// Opens a window to the right of `at` in a Row, below it in a Column. Its
-// shell starts in the focused window's folder.
-open_window :: proc(at: ^Node, kind: Kind) {
-	dir := term_cwd(focused.term) if focused != nil else ""
+// Opens a window to the right of `at` in a Row, below it in a Column, with
+// a shell or (edit) an editor. Either starts in the focused window's folder.
+open_window :: proc(at: ^Node, kind: Kind, edit := false) {
+	dir := pane_cwd(focused.pane) if focused != nil else ""
 	next_num += 1
 	w := new(Node)
 	w.kind, w.num = .Window, next_num
-	w.term = term_open(dir)
+	w.pane = editor_open(dir) if edit else term_open(dir)
 	w.life.to = 1
 	append(&windows, w)
 	attach(w, at, kind, true)
@@ -219,7 +220,7 @@ open_window :: proc(at: ^Node, kind: Kind) {
 close_window :: proc(w: ^Node) {
 	if move.w == w do move.w = nil
 	detach(w)
-	term_close(w.term)
+	pane_close(w.pane)
 	w.closing, w.life.to = true, 0
 	if focused == w {
 		focused = nil
@@ -303,7 +304,7 @@ leaves :: proc(n: ^Node, out: ^[dynamic]^Node) {
 // Input
 
 keys :: proc() {
-	for w in windows do if !w.closing && w.term.dead do close_window(w) // its shell exited
+	for w in windows do if !w.closing && pane_gone(w.pane) do close_window(w) // its shell exited, or :q
 	if ui.shortcut(.O) || overview && (ui.key_pressed(.escape) || ui.key_pressed(.enter)) do toggle_overview()
 	if ui.shortcut(.N) do open_window(top_level(focused), .Row)
 	// ⌘+ (with or without Shift: the key is =), ⌘- and ⌘0 size the text of
@@ -313,6 +314,7 @@ keys :: proc() {
 	if ui.shortcut(.num0) do mono.size = TEXT
 	if focused != nil {
 		if ui.shortcut(.D) do open_window(focused, .Row)
+		if ui.shortcut(.E) do open_window(focused, .Row, edit = true)
 		if ui.shortcut(.D, {ui.PRIMARY, .Shift}) do open_window(focused, .Column)
 		if ui.shortcut(.W) do close_window(focused)
 	}
@@ -322,19 +324,11 @@ keys :: proc() {
 	if ui.shortcut(.K, {.Alt}) || ui.shortcut(.arrow_up, {.Alt})    || overview && ui.key_pressed(.arrow_up)    do move_focus({0, -1})
 	if ui.shortcut(.J, {.Alt}) || ui.shortcut(.arrow_down, {.Alt})  || overview && ui.key_pressed(.arrow_down)  do move_focus({0, 1})
 
-	// The rest of the typing goes to the focused terminal. Command shortcuts stay the app's.
+	// The rest of the typing goes to the focused pane.
 	if overview || focused == nil do return
-	if ui.shortcut(.C) do if text := term_copy(focused.term); text != "" do toast_copied(text)
-	if ui.shortcut(.V) do term_paste(focused.term, transmute([]u8)glass.clipboard_get(context.temp_allocator)) // a fresh copy: it may be changed
-	typed := len(ui.ctx.text_input) > 0
-	for &e in ui.ctx.keys { // F12 stays frost's: its frame-time overlay
-		if e.key != .none && e.key != .f12 && .Super not_in e.modifiers && term_key(focused.term, e.key, e.modifiers, e.repeat) {
-			ui.consume(&e)
-			typed = true
-		}
-	}
-	term_text(focused.term, ui.ctx.text_input[:])
-	if typed do term_unselect(focused.term) // typing replaces what was selected, as in Ghostty
+	if ui.shortcut(.C) do if text := pane_copy(focused.pane); text != "" do toast_copied(text)
+	if ui.shortcut(.V) do pane_paste(focused.pane, transmute([]u8)glass.clipboard_get(context.temp_allocator)) // a fresh copy: it may be changed
+	pane_keys(focused.pane)
 }
 
 // Says what was copied: a short line itself, more as a count of lines.
@@ -607,6 +601,7 @@ top_bar :: proc() {
 		if ui.icon_button(.Plus, "New window  ⌘N") do open_window(top_level(focused), .Row)
 		if ui.icon_button(.Split, "Split right  ⌘D") && focused != nil do open_window(focused, .Row)
 		if ui.icon_button(.Split_Down, "Split down  ⇧⌘D") && focused != nil do open_window(focused, .Column)
+		if ui.icon_button(.Pencil, "Edit  ⌘E") do open_window(focused if focused != nil else top_level(focused), .Row, edit = true)
 		if ui.icon_button(.Close, "Close  ⌘W") && focused != nil do close_window(focused)
 		ui.space(8)
 		if ui.icon_button(.Grid, "Overview  ⌘O", selected = overview) do toggle_overview()
@@ -677,8 +672,8 @@ draw_window :: proc(w: ^Node) {
 		focused = w
 		toggle_overview()
 	}
-	if res.hovered && !overview && abs(ui.ctx.scroll_px.y) > abs(ui.ctx.scroll_px.x) do term_scroll(w.term, ui.ctx.scroll_px.y / line_h)
-	if !w.closing do term_fit(w.term, w.target.w, w.target.h - TITLE_H)
+	if res.hovered && !overview && abs(ui.ctx.scroll_px.y) > abs(ui.ctx.scroll_px.x) do pane_scroll(w.pane, ui.ctx.scroll_px.y / line_h)
+	if !w.closing do pane_fit(w.pane, w.target.w, w.target.h - TITLE_H)
 
 	radius := 10 + 6 * clamp(ov.x, 0, 1)
 	ui.draw_elevation(d, radius, 2)
@@ -686,16 +681,14 @@ draw_window :: proc(w: ^Node) {
 	ui.push_clip(d)
 
 	th := TITLE_H * z
-	title := term_title(w.term)
+	title := pane_title(w.pane)
 	ui.draw_box({d.x, d.y, d.w, th}, t.panel, {radius, radius, 0, 0})
 	ui.draw_rect({d.x, d.y + th, d.w, 1}, t.divider)
 	ui.draw_text_in({d.x + PAD * z, d.y, d.w, th}, title, {size = 12 * z, weight = .Medium}, t.text if w == focused else t.text_muted)
 
 	body := ui.Rect{d.x, d.y + th + 1, d.w, d.h - th - 1}
-	if !overview && !w.closing do term_mouse(w.term, body, z, res.pressed && ui.contains(body, ui.ctx.mouse)) // a press on the title bar moves the window instead
-	ui.push_clip(body)
-	term_draw(w.term, body, z, radius, w == focused && !overview)
-	ui.pop_clip()
+	pressed := !overview && !w.closing && res.pressed && ui.contains(body, ui.ctx.mouse) // a press on the title bar moves the window instead
+	pane_draw(w.pane, body, z, radius, w == focused && !overview, pressed)
 	ui.pop_clip()
 
 	if w == focused do ui.draw_box(ui.inset(d, -3), {}, radius + 3, 2, ui.alpha(t.accent, 0.9))
