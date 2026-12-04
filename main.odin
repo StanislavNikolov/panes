@@ -318,11 +318,13 @@ keys :: proc() {
 		if ui.shortcut(.D, {ui.PRIMARY, .Shift}) do open_window(focused, .Column)
 		if ui.shortcut(.W) do close_window(focused)
 	}
-	// Alt with hjkl or an arrow moves the focus; in the overview plain arrows do too.
-	if ui.shortcut(.H, {.Alt}) || ui.shortcut(.arrow_left, {.Alt})  || overview && ui.key_pressed(.arrow_left)  do move_focus({-1, 0})
-	if ui.shortcut(.L, {.Alt}) || ui.shortcut(.arrow_right, {.Alt}) || overview && ui.key_pressed(.arrow_right) do move_focus({1, 0})
-	if ui.shortcut(.K, {.Alt}) || ui.shortcut(.arrow_up, {.Alt})    || overview && ui.key_pressed(.arrow_up)    do move_focus({0, -1})
-	if ui.shortcut(.J, {.Alt}) || ui.shortcut(.arrow_down, {.Alt})  || overview && ui.key_pressed(.arrow_down)  do move_focus({0, 1})
+	// Command with hjkl or an arrow moves the focus; in the overview plain
+	// arrows do too. Not Option: it types text (Option-h is ˙), starts dead
+	// keys on some layouts, and is Meta for the programs in the terminals.
+	if ui.shortcut(.H) || ui.shortcut(.arrow_left)  || overview && ui.key_pressed(.arrow_left)  do move_focus({-1, 0})
+	if ui.shortcut(.L) || ui.shortcut(.arrow_right) || overview && ui.key_pressed(.arrow_right) do move_focus({1, 0})
+	if ui.shortcut(.K) || ui.shortcut(.arrow_up)    || overview && ui.key_pressed(.arrow_up)    do move_focus({0, -1})
+	if ui.shortcut(.J) || ui.shortcut(.arrow_down)  || overview && ui.key_pressed(.arrow_down)  do move_focus({0, 1})
 
 	// The rest of the typing goes to the focused pane.
 	if overview || focused == nil do return
@@ -345,7 +347,6 @@ toast_copied :: proc(text: string) {
 
 // Focuses the nearest window in direction d, preferring ones in line.
 move_focus :: proc(d: [2]f32) {
-	clear(&ui.ctx.text_input) // what Option made of the key (Option-h is ˙) is not typing
 	if focused == nil do return
 	a := center(key_rect(focused))
 	best := max(f32)
