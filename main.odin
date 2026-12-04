@@ -1,0 +1,502 @@
+package panes
+
+/*
+A scrolling tiling window system.
+
+Windows are leaves of a split tree: a Row puts its children side by side, a
+Column stacks them. The root is a Row, and it is a carousel: every window is
+about 100 columns wide, and when they do not fit the strip scrolls sideways
+instead of squeezing them. When they do fit, they stretch to fill the width.
+
+Every window rect is a spring, so splits, closes and scrolling all animate.
+The overview pulls every window into a grid, springboard style: each window
+is drawn at a mix of where it lives and its grid cell, scaled with its content.
+*/
+
+import "core:fmt"
+import "core:math"
+import "core:slice"
+import "core:strings"
+import ui "../058-frost/frost"
+
+COLS    :: 100
+GUTTER  :: 6 // columns for line numbers
+PAD     :: f32(12)
+TITLE_H :: f32(30)
+LINE_H  :: f32(18)
+GAP     :: f32(10)
+BAR_H   :: f32(44)
+MONO    :: ui.Text_Style{size = 12.5, font = .Mono}
+
+SOURCE :: #load("main.odin", string)
+
+Kind :: enum u8 { Window, Row, Column }
+
+Node :: struct {
+	kind:     Kind,
+	parent:   ^Node,
+	children: [dynamic]^Node,
+	target:   ui.Rect, // where layout put it, in strip coordinates
+
+	// windows
+	num:      int,
+	at:       [4]Spring, // x, y, w, h, following target
+	cell:     [4]Spring, // its place in the overview, on screen
+	life:     Spring,    // 0 -> 1 when it opens, back to 0 when it closes
+	closing:  bool,
+	scroll:   f32,
+}
+
+Spring :: struct { x, v, to: f32 }
+
+root:     ^Node
+focused:  ^Node
+windows:  [dynamic]^Node // every window drawn, the closing ones too
+next_num: int
+lines:    []string
+
+view:     ui.Rect // where the windows go
+char_w:   f32
+win_w:    f32
+cam:      Spring  // how far the strip is scrolled
+max_cam:  f32
+follow:   bool    // scroll the focused window into view after the next layout
+swipe_at: f64     // when the strip was last scrolled by hand; it snaps once that stops
+swiping:  bool
+overview: bool
+ov:       Spring  // 0 tiled, 1 overview
+
+main :: proc() {
+	ui.run("Panes", frame, 1440, 900, init, unified_titlebar = true)
+}
+
+init :: proc() {
+	lines = strings.split_lines(SOURCE)
+	root = new(Node)
+	root.kind = .Row
+	for _ in 0..<3 do open_window(top_level(focused), .Row)
+	focused = root.children[0]
+}
+
+frame :: proc() {
+	t := &ui.ctx.theme
+	char_w = ui.measure_text("0", MONO)
+	win_w = math.round(char_w * (COLS + GUTTER) + 2 * PAD)
+	view = {0, BAR_H, ui.ctx.size.x, ui.ctx.size.y - BAR_H}
+
+	ui.draw_box(view, ui.mix(t.bg, t.accent, 0.16), fill2 = ui.mix(t.bg, t.series[3], 0.08))
+	top_bar()
+	keys()
+
+	strip_w := max(natural_w(root), view.w - 2 * GAP)
+	if len(root.children) > 0 do layout(root, {GAP, view.y + GAP, strip_w, view.h - 2 * GAP})
+	max_cam = max(strip_w + 2 * GAP - view.w, 0)
+	if follow {
+		if focused != nil do reveal(focused)
+		follow = false
+	}
+	carousel()
+	place_cells()
+
+	spring(&cam, 280, 34)
+	spring(&ov, 210, 23)
+	#reverse for w, i in windows {
+		if w.closing && w.life.x == 0 {
+			ordered_remove(&windows, i)
+			free(w)
+			continue
+		}
+		if !w.closing do aim(&w.at, w.target, w.at[2].to == 0)
+		for &s in w.at do spring(&s, 320, 34)
+		for &s in w.cell do spring(&s, 260, 28)
+		spring(&w.life, 300, 32)
+	}
+
+	page_dots()
+	ui.push_clip(view)
+	for w in windows do draw_window(w)
+	ui.pop_clip()
+	if len(windows) == 0 {
+		ui.draw_text_in(view, "No windows. ⌘N opens one.", ui.text_style(.Body), t.text_muted, .Center)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The tree
+
+natural_w :: proc(n: ^Node) -> f32 {
+	w: f32
+	switch n.kind {
+	case .Window: w = win_w
+	case .Row:    for c in n.children do w += natural_w(c) + GAP; w -= GAP
+	case .Column: for c in n.children do w = max(w, natural_w(c))
+	}
+	return w
+}
+
+layout :: proc(n: ^Node, r: ui.Rect) {
+	n.target = r
+	gaps := GAP * f32(len(n.children) - 1)
+	switch n.kind {
+	case .Window:
+	case .Row:
+		k := (r.w - gaps) / (natural_w(n) - gaps) // > 1 when there is room to spare
+		x := r.x
+		for c in n.children {
+			w := natural_w(c) * k
+			x0, x1 := math.round(x), math.round(x + w)
+			layout(c, {x0, r.y, x1 - x0, r.h})
+			x += w + GAP
+		}
+	case .Column:
+		h := (r.h - gaps) / f32(len(n.children))
+		for c, i in n.children {
+			y := r.y + f32(i) * (h + GAP)
+			y0, y1 := math.round(y), math.round(y + h)
+			layout(c, {r.x, y0, r.w, y1 - y0})
+		}
+	}
+}
+
+// Opens a window next to `at`: to its right in a Row, below it in a Column.
+open_window :: proc(at: ^Node, kind: Kind) {
+	next_num += 1
+	w := new(Node)
+	w.kind, w.num = .Window, next_num
+	w.scroll = f32(next_num * 53 % len(lines)) * LINE_H
+	w.life.to = 1
+	append(&windows, w)
+	if at == nil {
+		append(&root.children, w)
+		w.parent = root
+	} else {
+		p := at.parent
+		i, _ := slice.linear_search(p.children[:], at)
+		if p.kind != kind { // put `at` in a new container of the right kind
+			c := new(Node)
+			c.kind, c.parent = kind, p
+			p.children[i] = c
+			append(&c.children, at)
+			at.parent = c
+			p, i = c, 0
+		}
+		inject_at(&p.children, i + 1, w)
+		w.parent = p
+	}
+	focused, follow = w, true
+}
+
+close_window :: proc(w: ^Node) {
+	p := w.parent
+	i, _ := slice.linear_search(p.children[:], w)
+	ordered_remove(&p.children, i)
+	if p != root && len(p.children) == 1 { // a container of one is just that one
+		only := p.children[0]
+		g := p.parent
+		j, _ := slice.linear_search(g.children[:], p)
+		if only.kind == g.kind {
+			ordered_remove(&g.children, j)
+			for c, k in only.children {
+				inject_at(&g.children, j + k, c)
+				c.parent = g
+			}
+			delete(only.children)
+			free(only)
+		} else {
+			g.children[j] = only
+			only.parent = g
+		}
+		delete(p.children)
+		free(p)
+	}
+	w.closing, w.life.to = true, 0
+	if focused == w {
+		focused = nil
+		best := max(f32)
+		for o in windows {
+			if o.closing do continue
+			if d := dist(key_rect(o), key_rect(w)); d < best do focused, best = o, d
+		}
+		follow = true
+	}
+}
+
+top_level :: proc(n: ^Node) -> ^Node {
+	n := n
+	for n != nil && n.parent != root do n = n.parent
+	return n
+}
+
+leaves :: proc(n: ^Node, out: ^[dynamic]^Node) {
+	if n.kind == .Window do append(out, n)
+	for c in n.children do leaves(c, out)
+}
+
+// ---------------------------------------------------------------------------
+// Input
+
+keys :: proc() {
+	if ui.shortcut(.O) || overview && (ui.key_pressed(.escape) || ui.key_pressed(.enter)) do toggle_overview()
+	if ui.shortcut(.N) do open_window(top_level(focused), .Row)
+	if focused != nil {
+		if ui.shortcut(.D) do open_window(focused, .Row)
+		if ui.shortcut(.D, {ui.PRIMARY, .Shift}) do open_window(focused, .Column)
+		if ui.shortcut(.W) do close_window(focused)
+	}
+	if ui.key_pressed(.arrow_left)  || ui.shortcut(.H, {.Alt}) do move_focus({-1, 0})
+	if ui.key_pressed(.arrow_right) || ui.shortcut(.L, {.Alt}) do move_focus({1, 0})
+	if ui.key_pressed(.arrow_up)    || ui.shortcut(.K, {.Alt}) do move_focus({0, -1})
+	if ui.key_pressed(.arrow_down)  || ui.shortcut(.J, {.Alt}) do move_focus({0, 1})
+}
+
+// Focuses the nearest window in direction d, preferring ones in line.
+move_focus :: proc(d: [2]f32) {
+	if focused == nil do return
+	a := center(key_rect(focused))
+	best := max(f32)
+	for w in windows {
+		if w.closing || w == focused do continue
+		v := center(key_rect(w)) - a
+		along, across := v.x * d.x + v.y * d.y, abs(v.x * d.y - v.y * d.x)
+		if along > 1 && along + 2 * across < best do focused, best, follow = w, along + 2 * across, true
+	}
+}
+
+toggle_overview :: proc() {
+	overview = !overview
+	ov.to = 1 if overview else 0
+	if !overview && focused != nil { // the camera is out of sight until the windows fly back
+		reveal(focused)
+		cam = {x = cam.to, to = cam.to}
+	}
+}
+
+// Scrolls the strip the least that shows all of w.
+reveal :: proc(w: ^Node) {
+	r := w.target
+	if r.x + r.w + GAP - cam.to > view.w do cam.to = r.x + r.w + GAP - view.w
+	if r.x - GAP < cam.to do cam.to = r.x - GAP
+	cam.to = clamp(cam.to, 0, max_cam)
+}
+
+// Sideways scrolling moves the strip with the fingers, past the ends with
+// resistance. When it stops, the strip settles on the nearest window edge.
+carousel :: proc() {
+	d := ui.ctx.scroll_px
+	if !overview && abs(d.x) > abs(d.y) && ui.contains(view, ui.ctx.mouse) {
+		dx := -d.x
+		if cam.x + dx < 0 || cam.x + dx > max_cam do dx *= 0.35
+		cam = {x = cam.x + dx, to = cam.x + dx}
+		swipe_at, swiping = ui.ctx.time, true
+	}
+	if !swiping {
+		cam.to = clamp(cam.to, 0, max_cam)
+		return
+	}
+	if wait := 0.12 - (ui.ctx.time - swipe_at); wait > 0 {
+		ui.wake_after(wait)
+		return
+	}
+	swiping = false
+	best := max(f32)
+	for c in root.children {
+		edges := [2]f32{c.target.x - GAP, c.target.x + c.target.w + GAP - view.w}
+		for x in edges {
+			x := clamp(x, 0, max_cam)
+			if abs(x - cam.x) < best do cam.to, best = x, abs(x - cam.x)
+		}
+	}
+	// The focus stays on screen: if it scrolled away, take the most visible window.
+	shown :: proc(r: ui.Rect) -> f32 { return min(r.x + r.w, cam.to + view.w) - max(r.x, cam.to) }
+	if focused != nil && shown(focused.target) < focused.target.w - 1 {
+		for w in windows do if !w.closing && shown(w.target) > shown(focused.target) do focused = w
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+
+// Lays the windows out in the grid that shows them largest, in tree order.
+place_cells :: proc() {
+	ws: [dynamic]^Node
+	ws.allocator = context.temp_allocator
+	leaves(root, &ws)
+	n := len(ws)
+	if n == 0 do return
+	LABEL :: f32(28)
+	GX, GY :: f32(40), f32(28)
+	area := ui.inset_xy(view, 64, 40)
+	ref := [2]f32{win_w, view.h - 2 * GAP}
+	s, cols: f32 = 0, 1
+	for c in 1..=n {
+		rows := f32((n + c - 1) / c)
+		cs := min((area.w - GX * f32(c - 1)) / (f32(c) * ref.x), (area.h - GY * (rows - 1) - LABEL * rows) / (rows * ref.y), 0.5)
+		if cs > s do s, cols = cs, f32(c)
+	}
+	rows := math.ceil(f32(n) / cols)
+	cell := ref * s
+	o := [2]f32{area.x, area.y} + ([2]f32{area.w, area.h} - {cols * (cell.x + GX) - GX, rows * (cell.y + LABEL + GY) - GY}) / 2
+	for w, i in ws {
+		p := o + {f32(i) - f32(i / int(cols)) * cols, f32(i / int(cols))} * (cell + {GX, LABEL + GY})
+		k := min(s, cell.x / w.target.w, cell.y / w.target.h)
+		size := [2]f32{w.target.w, w.target.h} * k
+		aim(&w.cell, {p.x + (cell.x - size.x) / 2, p.y + (cell.y - size.y) / 2, size.x, size.y}, !overview || w.at[2].to == 0)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+top_bar :: proc() {
+	t := &ui.ctx.theme
+	ui.draw_rect({0, 0, ui.ctx.size.x, BAR_H}, t.panel)
+	ui.draw_rect({0, BAR_H - 1, ui.ctx.size.x, 1}, t.divider)
+	if ui.row(h = BAR_H, pad = 8, gap = 2) {
+		ui.window_drag_region()
+		ui.space(ui.ctx.titlebar_inset.x)
+		ui.label("Panes", .Strong)
+		ui.spacer()
+		if ui.icon_button(.Plus, "New window  ⌘N") do open_window(top_level(focused), .Row)
+		if ui.icon_button(.Split, "Split right  ⌘D") && focused != nil do open_window(focused, .Row)
+		if ui.icon_button(.Split_Down, "Split down  ⇧⌘D") && focused != nil do open_window(focused, .Column)
+		if ui.icon_button(.Close, "Close  ⌘W") && focused != nil do close_window(focused)
+		ui.space(8)
+		if ui.icon_button(.Grid, "Overview  ⌘O", selected = overview) do toggle_overview()
+	}
+}
+
+// One dot per column of the strip in the title bar, lit by how much of it is
+// on screen; the focused one in the accent color.
+page_dots :: proc() {
+	t := &ui.ctx.theme
+	n := f32(len(root.children))
+	if max_cam == 0 do return
+	ui.ctx.opacity = 1 - clamp(ov.x, 0, 1)
+	defer ui.ctx.opacity = 1
+	x := (ui.ctx.size.x - (n - 1) * 14) / 2
+	for c, i in root.children {
+		r := c.target
+		shown := clamp((min(r.x + r.w, cam.x + view.w) - max(r.x, cam.x)) / r.w, 0, 1)
+		color := t.accent if c == top_level(focused) else ui.mix(t.text_faint, t.text, shown)
+		ui.draw_circle({x + f32(i) * 14, BAR_H / 2}, 3 + shown, color)
+	}
+}
+
+draw_window :: proc(w: ^Node) {
+	t := &ui.ctx.theme
+	b := rect(w.at)
+	b.x -= cam.x
+	d := lerp_rect(b, rect(w.cell), ov.x)
+	id := ui.make_id(#location(), u64(w.num))
+	cid := ui.make_id(#location(), u64(w.num))
+	res: ui.Interaction
+	if !w.closing do res = ui.interact(id, d)
+	lift := ui.anim(id, 0, 1 if overview && (res.hovered || ui.ctx.hot == cid) else 0, 18)
+	d = scale_rect(d, (0.9 + 0.1 * w.life.x) * (1 + 0.04 * lift))
+	z := d.w / b.w // how much the content is scaled
+	ui.ctx.opacity = clamp(w.life.x, 0, 1)
+	defer ui.ctx.opacity = 1
+
+	if overview && res.hovered do ui.set_cursor(.Pointing_Hand)
+	if res.pressed && !overview do focused, follow = w, true
+	if res.clicked && overview {
+		focused = w
+		toggle_overview()
+	}
+	if res.hovered && !overview && abs(ui.ctx.scroll_px.y) > abs(ui.ctx.scroll_px.x) {
+		content := PAD * 2 + f32(len(lines)) * LINE_H
+		w.scroll = clamp(w.scroll - ui.ctx.scroll_px.y, 0, max(content - (b.h - TITLE_H), 0))
+	}
+
+	radius := 10 + 6 * clamp(ov.x, 0, 1)
+	ui.draw_elevation(d, radius, 2)
+	ui.draw_box(d, t.surface, radius, 1, t.border)
+	ui.push_clip(d)
+
+	th := TITLE_H * z
+	title := fmt.tprintf("main.odin — %d", w.num)
+	ui.draw_box({d.x, d.y, d.w, th}, t.panel, {radius, radius, 0, 0})
+	ui.draw_rect({d.x, d.y + th, d.w, 1}, t.divider)
+	ui.draw_circle({d.x + 16 * z, d.y + th / 2}, 4 * z, t.series[w.num % len(t.series)])
+	ui.draw_text_in({d.x + 28 * z, d.y, d.w, th}, title, {size = 12 * z, weight = .Medium}, t.text if w == focused else t.text_muted)
+
+	body := ui.Rect{d.x, d.y + th, d.w, d.h - th}
+	ui.push_clip(body)
+	mono := ui.Text_Style{size = MONO.size * z, font = .Mono}
+	for i := int(max(w.scroll - PAD, 0) / LINE_H); i < len(lines); i += 1 {
+		y := body.y + (PAD + f32(i) * LINE_H - w.scroll) * z
+		if y > body.y + body.h do break
+		x := d.x + PAD * z
+		line := lines[i]
+		color := t.success if strings.has_prefix(strings.trim_left_space(line), "//") else t.text
+		ui.draw_text_in({x, y, (GUTTER - 2) * char_w * z, LINE_H * z}, fmt.tprint(i + 1), mono, t.text_faint, .End)
+		ui.draw_text_in({x + GUTTER * char_w * z, y, 0, LINE_H * z}, line, mono, color)
+	}
+	ui.pop_clip()
+	ui.pop_clip()
+
+	if w == focused do ui.draw_box(ui.inset(d, -3), {}, radius + 3, 2, ui.alpha(t.accent, 0.9))
+
+	if ov.x > 0.6 { // the label under its card, once the card is nearly there
+		ui.ctx.opacity = clamp(min(w.life.x, (ov.x - 0.6) / 0.4), 0, 1)
+		ui.draw_text_in({d.x - 40, d.y + d.h + 6, d.w + 80, 20}, title, ui.text_style(.Strong), t.text, .Center)
+		ui.ctx.opacity = clamp(w.life.x, 0, 1)
+	}
+
+	// Close: in the title bar, or a badge on the corner of a hovered card.
+	if w.closing || overview && lift < 0.01 do return
+	cb := ui.Rect{d.x - 9, d.y - 9, 22, 22} if overview else ui.Rect{d.x + d.w - th, d.y, th, th}
+	cres := ui.interact(cid, cb)
+	if cres.clicked do close_window(w)
+	if overview {
+		ui.ctx.opacity *= lift
+		ui.draw_elevation(cb, 11, 1)
+		ui.draw_box(cb, t.raised, 11, 1, t.border_strong)
+	} else if cres.hovered {
+		ui.draw_box(ui.inset(cb, 5 * z), t.hover, 6 * z)
+	}
+	is := 12 * (1 if overview else z)
+	ui.draw_icon(.Close, {cb.x + (cb.w - is) / 2, cb.y + (cb.h - is) / 2, is, is}, t.text if cres.hovered else t.text_muted, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Springs and rects
+
+// Moves s towards s.to like a damped spring and keeps frames coming until it rests.
+spring :: proc(s: ^Spring, stiffness, damping: f32) {
+	if s.x == s.to && s.v == 0 do return
+	ui.request_redraw()
+	for dt := ui.ctx.dt; dt > 0; dt -= 1.0 / 240 {
+		h := min(dt, 1.0 / 240)
+		s.v += (stiffness * (s.to - s.x) - damping * s.v) * h
+		s.x += s.v * h
+	}
+	if abs(s.to - s.x) < 0.002 && abs(s.v) < 0.02 do s^ = {x = s.to, to = s.to}
+}
+
+aim :: proc(s: ^[4]Spring, r: ui.Rect, snap: bool) {
+	v := [4]f32{r.x, r.y, r.w, r.h}
+	for &sp, i in s {
+		sp.to = v[i]
+		if snap do sp = {x = v[i], to = v[i]}
+	}
+}
+
+rect :: proc(s: [4]Spring) -> ui.Rect { return {s[0].x, s[1].x, s[2].x, s[3].x} }
+
+// Where w is for keyboard navigation: its grid cell or its tile.
+key_rect :: proc(w: ^Node) -> ui.Rect {
+	return {w.cell[0].to, w.cell[1].to, w.cell[2].to, w.cell[3].to} if overview else w.target
+}
+
+center :: proc(r: ui.Rect) -> [2]f32 { return {r.x + r.w / 2, r.y + r.h / 2} }
+
+dist :: proc(a, b: ui.Rect) -> f32 { d := center(a) - center(b); return math.sqrt(d.x * d.x + d.y * d.y) }
+
+lerp_rect :: proc(a, b: ui.Rect, t: f32) -> ui.Rect {
+	return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.w + (b.w - a.w) * t, a.h + (b.h - a.h) * t}
+}
+
+scale_rect :: proc(r: ui.Rect, s: f32) -> ui.Rect {
+	return {r.x + r.w * (1 - s) / 2, r.y + r.h * (1 - s) / 2, r.w * s, r.h * s}
+}
