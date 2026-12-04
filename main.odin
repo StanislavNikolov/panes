@@ -649,7 +649,6 @@ draw_window :: proc(w: ^Node) {
 	body := ui.Rect{d.x, d.y + th + 1, d.w, d.h - th - 1}
 	if !overview && !w.closing {
 		on_screen := ui.contains(body, ui.ctx.mouse)
-		if res.hovered && on_screen && moving == nil do ui.set_cursor(.IBeam)
 		sres := res
 		sres.pressed = res.pressed && on_screen // a press on the title bar moves the window instead
 		term_mouse(w.term, body, z, sres)
