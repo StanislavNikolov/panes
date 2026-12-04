@@ -61,6 +61,7 @@ win_w:    f32
 cam:      Spring  // how far the strip is scrolled
 max_cam:  f32
 follow:   bool    // scroll the focused window into view after the next layout
+drawn:    ^Node   // the focus the last frame started with
 swipe_at: f64     // when the strip was last scrolled by hand; it snaps once that stops
 swiping:  bool
 map_from: f32   // the pointer at the last minimap drag frame
@@ -142,6 +143,10 @@ frame :: proc() {
 	if len(windows) == 0 {
 		ui.draw_text_in(view, "No windows. ⌘N opens one.", ui.text_style(.Body), t.text_muted, .Center)
 	}
+	// A click moved the focus mid-frame, after some windows were drawn, or
+	// wants a scroll that the next layout does: that frame has to come.
+	if follow || focused != drawn do ui.request_redraw()
+	drawn = focused
 }
 
 // ---------------------------------------------------------------------------
