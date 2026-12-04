@@ -65,19 +65,37 @@ cam:      Spring  // how far the strip is scrolled
 max_cam:  f32
 follow:   bool    // scroll the focused window into view after the next layout
 drawn:    ^Node   // the focus the last frame started with
-swipe_at: f64     // when the strip was last scrolled by hand; it snaps once that stops
-swiping:  bool
-map_from: f32   // the pointer at the last minimap drag frame
-map_drag: bool  
 overview: bool
-resizing: bool     // a gap is held: the windows follow it without springing
-grip_right:  bool   // the held gap resizes the window on its right
-grip_off:    f32    // from the pointer to the edge being moved
-grip_anchor: f32    // that window's right edge on screen when the gap was grabbed
-moving:   ^Node    // the window held by its title bar
-grab:     [2]f32   // where it was grabbed, from its corner
-pressed:  [2]f32   // where the press began; moving starts past a few points
 ov:       Spring  // 0 tiled, 1 overview
+
+// The strip scrolled by hand (a swipe, the minimap, a window held at an
+// edge). It snaps to a window edge once that stops.
+swipe: struct {
+	on: bool,
+	at: f64, // when it last moved
+}
+
+// The minimap held: a click focuses a window, a drag moves the frame.
+map_drag: struct {
+	on:   bool, // it moved past a click
+	from: f32,  // the pointer at the last frame
+}
+
+// A gap held to resize windows: they follow it without springing.
+grip: struct {
+	on:     bool, // held this frame
+	right:  bool, // it resizes the window on its right
+	off:    f32,  // from the pointer to the edge being moved
+	anchor: f32,  // that window's right edge on screen when the gap was grabbed
+}
+
+// A window held by its title bar: it leaves its spot once the pointer has
+// moved a few points, and drops beside the window under the pointer.
+move: struct {
+	w:    ^Node,
+	grab: [2]f32, // where it was grabbed, from its corner
+	from: [2]f32, // where the press began
+}
 
 main :: proc() {
 	ui.run("Panes", frame, 1440, 900, init, unified_titlebar = true)
@@ -121,9 +139,7 @@ frame :: proc() {
 			free(w)
 			continue
 		}
-		r := w.target
-		if w == moving && dragging() do r.x, r.y = ui.ctx.mouse.x - grab.x + cam.x, ui.ctx.mouse.y - grab.y
-		if !w.closing do aim(&w.at, r, w.at[2].to == 0 || resizing || w == moving && dragging())
+		if !w.closing && !(w == move.w && dragging()) do aim(&w.at, w.target, w.at[2].to == 0 || grip.on)
 		for &s in w.at do spring(&s, 320, 34)
 		for &s in w.cell do spring(&s, 260, 28)
 		spring(&w.life, 300, 32)
@@ -131,20 +147,10 @@ frame :: proc() {
 
 	minimap()
 	ui.push_clip(view)
-	for w in windows do if w != moving do draw_window(w)
-	resizing = false
+	for w in windows do if w != move.w do draw_window(w)
+	grip.on = false
 	if !overview && ov.x == 0 do dividers(root)
-	if at, kind, after, zone, ok := drop_zone(); ok {
-		ui.draw_box(zone, ui.alpha(t.accent, 0.18), 12, 2, t.accent)
-		if !ui.ctx.mouse_down[0] {
-			detach(moving)
-			attach(moving, at, kind, after)
-			follow = true
-			ui.request_redraw() // this frame's layout is out of date, and nothing else is moving yet
-		}
-	}
-	if moving != nil do draw_window(moving)
-	if !ui.ctx.mouse_down[0] do moving = nil
+	held_window()
 	ui.pop_clip()
 	if len(windows) == 0 {
 		ui.draw_text_in(view, "No windows. ⌘N opens one.", ui.text_style(.Body), t.text_muted, .Center)
@@ -210,7 +216,7 @@ open_window :: proc(at: ^Node, kind: Kind) {
 }
 
 close_window :: proc(w: ^Node) {
-	if moving == w do moving = nil
+	if move.w == w do move.w = nil
 	detach(w)
 	term_close(w.term)
 	w.closing, w.life.to = true, 0
@@ -313,7 +319,7 @@ keys :: proc() {
 	// The rest of the typing goes to the focused terminal. Command shortcuts stay the app's.
 	if overview || focused == nil do return
 	if ui.shortcut(.C) do if text := term_copy(focused.term); text != "" do toast_copied(text)
-	if ui.shortcut(.V) do term_paste(focused.term, glass.clipboard_get(context.temp_allocator))
+	if ui.shortcut(.V) do term_paste(focused.term, transmute([]u8)glass.clipboard_get(context.temp_allocator)) // a fresh copy: it may be changed
 	typed := len(ui.ctx.text_input) > 0
 	for &e in ui.ctx.keys { // F12 stays frost's: its frame-time overlay
 		if e.key != .none && e.key != .f12 && .Super not_in e.modifiers && term_key(focused.term, e.key, e.modifiers, e.repeat) {
@@ -377,7 +383,7 @@ carousel :: proc() {
 		if push != 0 && (cam.x > 0 || push > 0) && (cam.x < max_cam || push < 0) {
 			x := clamp(cam.x + push * 1200 * ui.ctx.dt, 0, max_cam)
 			cam = {x = x, to = x}
-			swipe_at, swiping = ui.ctx.time, true
+			swipe.at, swipe.on = ui.ctx.time, true
 			ui.request_redraw()
 		}
 	}
@@ -386,17 +392,17 @@ carousel :: proc() {
 		dx := -d.x
 		if cam.x + dx < 0 || cam.x + dx > max_cam do dx *= 0.35
 		cam = {x = cam.x + dx, to = cam.x + dx}
-		swipe_at, swiping = ui.ctx.time, true
+		swipe.at, swipe.on = ui.ctx.time, true
 	}
-	if !swiping {
+	if !swipe.on {
 		cam.to = clamp(cam.to, 0, max_cam)
 		return
 	}
-	if wait := 0.12 - (ui.ctx.time - swipe_at); wait > 0 {
+	if wait := 0.12 - (ui.ctx.time - swipe.at); wait > 0 {
 		ui.wake_after(wait)
 		return
 	}
-	swiping = false
+	swipe.on = false
 	best := max(f32)
 	for c in root.children {
 		edges := [2]f32{c.target.x - GAP, c.target.x + c.target.w + GAP - view.w}
@@ -437,8 +443,8 @@ dividers :: proc(n: ^Node) {
 		if !on && lit == 0 do continue
 		trade := b != nil && (!row || a.target.w > natural_w(a) * a.size + 1)
 		right := !trade && b != nil && ui.ctx.mouse.x > r.x + r.w / 2 // which window the pointer is nearer
-		if res.pressed do grip_right = right
-		if res.down do right = grip_right && !trade
+		if res.pressed do grip.right = right
+		if res.down do right = grip.right && !trade
 		if row { // the edges that move light up
 			if !right do ui.draw_rect({a.target.x + a.target.w - 2 - cam.x, a.target.y, 2, a.target.h}, ui.alpha(t.accent, 0.8 * lit))
 			if right || trade do ui.draw_rect({b.target.x - cam.x, b.target.y, 2, b.target.h}, ui.alpha(t.accent, 0.8 * lit))
@@ -447,13 +453,13 @@ dividers :: proc(n: ^Node) {
 		if res.down || cam.x == cam.to do ui.set_cursor(.Resize_Horizontal if row else .Resize_Vertical) // not for gaps the strip sweeps past
 		if res.pressed { // the edge keeps its distance from the pointer
 			e := (b if right else a).target
-			grip_off = (e.x - cam.x if right else e.x + e.w - cam.x) - ui.ctx.mouse.x if row else e.y + e.h - ui.ctx.mouse.y
-			grip_anchor = e.x + e.w - cam.x
+			grip.off = (e.x - cam.x if right else e.x + e.w - cam.x) - ui.ctx.mouse.x if row else e.y + e.h - ui.ctx.mouse.y
+			grip.anchor = e.x + e.w - cam.x
 		}
 		if !res.down do continue
-		resizing = true
+		grip.on = true
 		min_w := 20 * char_w + 2 * PAD if row else TITLE_H + 3 * line_h
-		edge := (ui.ctx.mouse.x if row else ui.ctx.mouse.y) + grip_off
+		edge := (ui.ctx.mouse.x if row else ui.ctx.mouse.y) + grip.off
 		set_w :: proc(w: ^Node, want, min_w: f32) -> bool {
 			want := max(want, min_w)
 			if abs(want - w.target.w) < 1 do return false
@@ -474,7 +480,7 @@ dividers :: proc(n: ^Node) {
 			// pointer; where it cannot scroll further, that window gives or
 			// takes the difference.
 			x := clamp(a.target.x + a.target.w + GAP - edge, 0, max_cam)
-			changed = set_w(b, grip_anchor - edge, min_w)
+			changed = set_w(b, grip.anchor - edge, min_w)
 			changed = set_w(a, edge - GAP + x - a.target.x, min_w) || changed
 			if abs(x - cam.x) > 0.5 {
 				cam = {x = x, to = x}
@@ -489,8 +495,30 @@ dividers :: proc(n: ^Node) {
 
 // The held window has left its spot once the pointer moved a few points.
 dragging :: proc() -> bool {
-	d := ui.ctx.mouse - pressed
-	return moving != nil && d.x * d.x + d.y * d.y > 16
+	d := ui.ctx.mouse - move.from
+	return move.w != nil && d.x * d.x + d.y * d.y > 16
+}
+
+// The window held by its title bar: it follows the pointer, drawn over the
+// others, and drops where drop_zone says when the button comes up.
+held_window :: proc() {
+	w := move.w
+	if w == nil do return
+	if dragging() {
+		ui.set_cursor(.Grabbing)
+		aim(&w.at, {ui.ctx.mouse.x - move.grab.x + cam.x, ui.ctx.mouse.y - move.grab.y, w.target.w, w.target.h}, true)
+		if at, kind, after, zone, ok := drop_zone(); ok {
+			ui.draw_box(zone, ui.alpha(ui.ctx.theme.accent, 0.18), 12, 2, ui.ctx.theme.accent)
+			if !ui.ctx.mouse_down[0] {
+				detach(w)
+				attach(w, at, kind, after)
+				follow = true
+				ui.request_redraw() // this frame's layout is out of date, and nothing else is moving yet
+			}
+		}
+	}
+	draw_window(w)
+	if !ui.ctx.mouse_down[0] do move.w = nil
 }
 
 // Where the held window would land: beside the window under the pointer, on
@@ -500,7 +528,7 @@ drop_zone :: proc() -> (at: ^Node, kind: Kind, after: bool, zone: ui.Rect, ok: b
 	for w in windows {
 		r := w.target
 		r.x -= cam.x
-		if w.closing || w == moving || !ui.contains(r, ui.ctx.mouse) do continue
+		if w.closing || w == move.w || !ui.contains(r, ui.ctx.mouse) do continue
 		u := (ui.ctx.mouse - {r.x, r.y}) / {r.w, r.h}
 		edge := slice.min_index([]f32{u.x, 1 - u.x, u.y, 1 - u.y})
 		kind, after = Kind.Row if edge < 2 else .Column, edge % 2 == 1
@@ -581,18 +609,18 @@ minimap :: proc() {
 
 	id := ui.make_id(#location())
 	res := ui.interact(id, ui.inset(m, -4))
-	if res.pressed do map_from, map_drag = ui.ctx.mouse.x, false
-	if res.down && abs(ui.ctx.mouse.x - map_from) > 3 do map_drag = true
-	if res.down && map_drag {
-		x := clamp(cam.x + (ui.ctx.mouse.x - map_from) / s, 0, max_cam)
+	if res.pressed do map_drag.from, map_drag.on = ui.ctx.mouse.x, false
+	if res.down && abs(ui.ctx.mouse.x - map_drag.from) > 3 do map_drag.on = true
+	if res.down && map_drag.on {
+		x := clamp(cam.x + (ui.ctx.mouse.x - map_drag.from) / s, 0, max_cam)
 		cam = {x = x, to = x}
-		map_from = ui.ctx.mouse.x
-		swipe_at, swiping = ui.ctx.time, true
+		map_drag.from = ui.ctx.mouse.x
+		swipe.at, swipe.on = ui.ctx.time, true
 	}
-	if res.clicked && !map_drag {
+	if res.clicked && !map_drag.on {
 		for w in windows do if !w.closing && ui.contains(ui.inset(to_map(w.target, m, s), -GAP * s / 2), ui.ctx.mouse) do focused, follow = w, true
 	}
-	if res.hovered || res.down do ui.set_cursor(.Grabbing if map_drag && res.down else .Pointing_Hand)
+	if res.hovered || res.down do ui.set_cursor(.Grabbing if map_drag.on && res.down else .Pointing_Hand)
 
 	ui.draw_box(ui.inset(m, -3), ui.mix(t.bg, t.accent, 0.16), 5, 1, t.border)
 	for w in windows {
@@ -623,10 +651,9 @@ draw_window :: proc(w: ^Node) {
 	if overview && res.hovered do ui.set_cursor(.Pointing_Hand)
 	if res.pressed && !overview {
 		focused = w
-		if ui.ctx.mouse.y < d.y + TITLE_H do moving, grab, pressed = w, ui.ctx.mouse - {d.x, d.y}, ui.ctx.mouse
+		if ui.ctx.mouse.y < d.y + TITLE_H do move = {w, ui.ctx.mouse - {d.x, d.y}, ui.ctx.mouse}
 	}
 	if res.clicked && !overview && !dragging() do follow = true
-	if w == moving && dragging() do ui.set_cursor(.Grabbing)
 	if res.clicked && overview {
 		focused = w
 		toggle_overview()
@@ -643,16 +670,10 @@ draw_window :: proc(w: ^Node) {
 	title := term_title(w.term)
 	ui.draw_box({d.x, d.y, d.w, th}, t.panel, {radius, radius, 0, 0})
 	ui.draw_rect({d.x, d.y + th, d.w, 1}, t.divider)
-	ui.draw_circle({d.x + 16 * z, d.y + th / 2}, 4 * z, t.series[w.num % len(t.series)])
-	ui.draw_text_in({d.x + 28 * z, d.y, d.w, th}, title, {size = 12 * z, weight = .Medium}, t.text if w == focused else t.text_muted)
+	ui.draw_text_in({d.x + PAD * z, d.y, d.w, th}, title, {size = 12 * z, weight = .Medium}, t.text if w == focused else t.text_muted)
 
 	body := ui.Rect{d.x, d.y + th + 1, d.w, d.h - th - 1}
-	if !overview && !w.closing {
-		on_screen := ui.contains(body, ui.ctx.mouse)
-		sres := res
-		sres.pressed = res.pressed && on_screen // a press on the title bar moves the window instead
-		term_mouse(w.term, body, z, sres)
-	}
+	if !overview && !w.closing do term_mouse(w.term, body, z, res.pressed && ui.contains(body, ui.ctx.mouse)) // a press on the title bar moves the window instead
 	ui.push_clip(body)
 	term_draw(w.term, body, z, radius, w == focused && !overview)
 	ui.pop_clip()

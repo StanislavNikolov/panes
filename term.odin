@@ -38,6 +38,7 @@ Term :: struct {
 	dark:   Maybe(bool), // the theme its colors were set for
 	scroll: f32,     // rows scrolled by the wheel and not yet applied
 	dead:   bool,    // the shell exited
+	held:   f64,     // when the program began holding the screen (mode 2026), 0 if it is not
 
 	// Selecting with the mouse
 	gesture:   gt.Selection_Gesture,
@@ -280,22 +281,23 @@ term_key :: proc(t: ^Term, key: glass.Key, mods: glass.Modifiers, repeat: bool) 
 
 term_text :: proc(t: ^Term, text: []u8) { term_send(t, text) }
 
-term_paste :: proc(t: ^Term, text: string) {
-	if len(text) == 0 do return
+// Sends pasted text, made safe and bracketed if the program asked for it.
+// The text is changed in place: control bytes that could run commands become spaces.
+term_paste :: proc(t: ^Term, data: []u8) {
+	if len(data) == 0 do return
 	bracketed := gt.Mode_Config{mode = gt.mode(2004)}
 	gt.terminal_get(t.vt, .Mode, &bracketed)
-	data := transmute([]u8)strings.clone(text, context.temp_allocator)
-	out := make([]u8, len(data) + 16, context.temp_allocator)
+	out := make([]u8, len(data) + 12, context.temp_allocator) // the brackets are 6 bytes each
 	n: uint
 	if gt.paste_encode(raw_data(data), len(data), bracketed.value, raw_data(out), len(out), &n) == .Success do term_send(t, out[:n])
 }
 
 // Selects with the mouse, as Ghostty does: a drag selects cells, a double
 // click a word, a triple click a line, and holding the pointer above or below
-// the screen scrolls it. body is where the screen is drawn, scaled by z; res
-// is the window's interaction, pressed only if the press was on the screen.
-term_mouse :: proc(t: ^Term, body: ui.Rect, z: f32, res: ui.Interaction) {
-	if !res.pressed && !t.selecting do return
+// the screen scrolls it. body is where the screen is drawn, scaled by z;
+// pressed: the button went down on it this frame.
+term_mouse :: proc(t: ^Term, body: ui.Rect, z: f32, pressed: bool) {
+	if !pressed && !t.selecting do return
 	s := ui.ctx.scale
 	p := (ui.ctx.mouse - {body.x, body.y}) / z // points from the surface's corner
 	pos := gt.Surface_Position{f64(p.x * s), f64(p.y * s)}
@@ -315,7 +317,7 @@ term_mouse :: proc(t: ^Term, body: ui.Rect, z: f32, res: ui.Interaction) {
 	set :: gt.selection_gesture_event_set
 	sel: gt.Selection
 
-	if res.pressed {
+	if pressed {
 		t.selecting, t.drag_at, t.tick_at = true, ui.ctx.mouse, ui.ctx.time
 		time := u64(ui.ctx.time * 1e9)
 		set(events[.Press], .Ref, &ref)
@@ -434,6 +436,19 @@ key_map :: proc(k: glass.Key) -> (gt.Key, bool) {
 term_sync :: proc(t: ^Term) {
 	if d, ok := t.dark.?; !ok || d != ui.ctx.theme.dark do term_colors(t)
 	if !t.stale do return
+	// A program redrawing inside a synchronized update (mode 2026) is shown
+	// when the update ends, not half done; but for a second at most, as in Ghostty.
+	sync := gt.Mode_Config{mode = gt.mode(2026)}
+	gt.terminal_get(t.vt, .Mode, &sync)
+	if !sync.value {
+		t.held = 0
+	} else {
+		if t.held == 0 do t.held = ui.ctx.time
+		if wait := t.held + 1 - ui.ctx.time; wait > 0 {
+			ui.wake_after(wait) // on_readable asks for a frame when it ends
+			return
+		}
+	}
 	t.stale = false
 	gt.render_state_update(t.rs, t.vt)
 	t.colors = {size = size_of(gt.Render_Colors)}
