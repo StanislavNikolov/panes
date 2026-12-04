@@ -5,7 +5,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-build() { odin build . -out:"$1" -o:speed 2>&1 | grep -v "duplicate libraries" || true; test -x "$1"; }
+# The oldest macOS it runs on: libghostty-vt is built for 13. Odin would
+# otherwise build for the macOS it runs on, which only that one or newer runs.
+MACOS=13.0
+
+build() { odin build . -out:"$1" -o:speed -minimum-os-version:$MACOS 2>&1 | grep -v "duplicate libraries" || true; test -x "$1"; }
 
 case "${1:-}" in
 "")
@@ -20,11 +24,11 @@ app | dmg)
 	fi
 	rm -rf Panes.app
 	mkdir -p Panes.app/Contents/MacOS Panes.app/Contents/Resources
-	cp assets/Info.plist Panes.app/Contents/
+	sed "s/MACOS_VERSION/$MACOS/" assets/Info.plist > Panes.app/Contents/Info.plist
 	# Assets.car holds the Liquid Glass icon; Panes.icns is the flat one older macOS shows.
 	xcrun actool assets/Panes.icon --compile Panes.app/Contents/Resources \
 		--app-icon Panes --platform macosx --target-device mac \
-		--minimum-deployment-target 11.0 --output-partial-info-plist /dev/null >/dev/null
+		--minimum-deployment-target $MACOS --output-partial-info-plist /dev/null >/dev/null
 	test -s Panes.app/Contents/Resources/Assets.car
 	build Panes.app/Contents/MacOS/Panes
 	codesign --force --sign - Panes.app
