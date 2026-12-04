@@ -14,6 +14,7 @@ has not changed, and a few rows for one that has.
 
 import "base:runtime"
 import "core:c"
+import "core:math"
 import "core:os"
 import "core:strings"
 import "core:unicode/utf8"
@@ -37,6 +38,12 @@ Term :: struct {
 	dark:   Maybe(bool), // the theme its colors were set for
 	scroll: f32,     // rows scrolled by the wheel and not yet applied
 	dead:   bool,    // the shell exited
+
+	// Selecting with the mouse
+	gesture:   gt.Selection_Gesture,
+	selecting: bool,   // the button went down on the screen and is held
+	drag_at:   [2]f32, // the pointer at the last drag event
+	tick_at:   f64,    // the last autoscroll tick
 
 	// The copy of the screen it is drawn from.
 	stale:  bool,    // the terminal changed since the copy was made
@@ -62,6 +69,7 @@ Line :: struct {
 	bgs:  [dynamic]Span,
 	runs: [dynamic]Span,
 	text: [dynamic]u8, // the runs' text, one after another
+	sel:  Maybe([2]u16), // the selected cells, first and last
 }
 Span :: struct {
 	x, n:   u16,  // cells
@@ -73,12 +81,17 @@ Span :: struct {
 
 encoder:   gt.Key_Encoder
 key_event: gt.Key_Event
+gesture_events: [gt.Gesture_Event_Type]gt.Selection_Gesture_Event
 
-term_open :: proc() -> ^Term {
+// Starts a shell in dir, or in the home folder without one (or if dir is gone).
+term_open :: proc(dir := "") -> ^Term {
 	if encoder == nil {
 		gt.key_encoder_new(nil, &encoder)
 		gt.key_event_new(nil, &key_event)
 		posix.signal(.SIGCHLD, auto_cast posix.SIG_IGN) // exited shells are reaped by the system
+		for &e, type in gesture_events do gt.selection_gesture_event_new(nil, &e, type)
+		interval := u64(500_000_000) // a second click within it selects a word, a third a line
+		gt.selection_gesture_event_set(gesture_events[.Press], .Repeat_Interval_Ns, &interval)
 	}
 	t := new(Term)
 	t.size, t.stale = {COLS, 40}, true
@@ -88,6 +101,7 @@ term_open :: proc() -> ^Term {
 	gt.render_state_new(nil, &t.rs)
 	gt.render_state_row_iterator_new(nil, &t.rows)
 	gt.render_state_row_cells_new(nil, &t.cells)
+	gt.selection_gesture_new(nil, &t.gesture)
 
 	// Everything the child needs is made before the fork: after it, it only execs.
 	shell := os.get_env("SHELL", context.temp_allocator)
@@ -96,16 +110,27 @@ term_open :: proc() -> ^Term {
 	env, _ := os.environ(context.temp_allocator)
 	envp: [dynamic]cstring
 	envp.allocator = context.temp_allocator
-	for kv in env do if !strings.has_prefix(kv, "TERM=") do append(&envp, strings.clone_to_cstring(kv, context.temp_allocator))
-	append(&envp, "TERM=xterm-256color", "COLORTERM=truecolor", nil)
+	home := os.get_env("HOME", context.temp_allocator)
+	start := dir if dir != "" else home
+	for kv in env do if !strings.has_prefix(kv, "TERM=") && !strings.has_prefix(kv, "PWD=") do append(&envp, strings.clone_to_cstring(kv, context.temp_allocator))
+	append(&envp, "TERM=xterm-256color", "COLORTERM=truecolor")
+	append(&envp, strings.clone_to_cstring(strings.concatenate({"PWD=", start}, context.temp_allocator), context.temp_allocator), nil) // the shell keeps the path as given, symlinks and all
 	path := strings.clone_to_cstring(shell, context.temp_allocator)
-	home := strings.clone_to_cstring(os.get_env("HOME", context.temp_allocator), context.temp_allocator)
+	cdir := strings.clone_to_cstring(start, context.temp_allocator)
+	chome := strings.clone_to_cstring(home, context.temp_allocator)
 
 	ws := Winsize{t.size.y, t.size.x, 0, 0}
 	fd: c.int
+	// The child is born in the folder: the app steps into it around the fork,
+	// so the shell's folder never reads as the app's, even right after.
+	here := posix.open(".", {.CLOEXEC}) // not passed on to the shell
+	if chdir(cdir) != 0 do chdir(chome)
 	t.pid = forkpty(&fd, nil, nil, &ws)
+	if t.pid != 0 {
+		fchdir(here)
+		posix.close(here)
+	}
 	if t.pid == 0 {
-		chdir(home)
 		execve(path, raw_data(argv), raw_data(envp))
 		_exit(127)
 	}
@@ -131,6 +156,7 @@ term_free :: proc(t: ^Term) {
 	gt.render_state_row_cells_free(t.cells)
 	gt.render_state_row_iterator_free(t.rows)
 	gt.render_state_free(t.rs)
+	gt.selection_gesture_free(t.gesture, t.vt)
 	gt.terminal_free(t.vt)
 	delete(t.grid)
 	for &l in t.lines do line_free(&l)
@@ -181,6 +207,17 @@ term_fit :: proc(t: ^Term, w, h: f32) {
 	gt.terminal_resize(t.vt, size.x, size.y, u32(char_w * s), u32(line_h * s))
 	ws := Winsize{size.y, size.x, u16(f32(size.x) * char_w * s), u16(f32(size.y) * line_h * s)}
 	darwin.syscall_ioctl(c.int(t.fd), TIOCSWINSZ, &ws)
+}
+
+// The shell's working folder, from the system: it needs nothing of the shell.
+// Empty if the shell is gone.
+term_cwd :: proc(t: ^Term) -> string {
+	if t.dead do return ""
+	// struct proc_vnodepathinfo: the current folder's vnode_info (152 bytes)
+	// and path (MAXPATHLEN), then the same for the root folder.
+	info: [2 * (152 + 1024)]u8
+	if proc_pidinfo(c.int(t.pid), PROC_PIDVNODEPATHINFO, 0, &info, c.int(len(info))) != c.int(len(info)) do return ""
+	return strings.clone_from_cstring(cstring(&info[152]), context.temp_allocator)
 }
 
 term_title :: proc(t: ^Term) -> string {
@@ -253,6 +290,107 @@ term_paste :: proc(t: ^Term, text: string) {
 	if gt.paste_encode(raw_data(data), len(data), bracketed.value, raw_data(out), len(out), &n) == .Success do term_send(t, out[:n])
 }
 
+// Selects with the mouse, as Ghostty does: a drag selects cells, a double
+// click a word, a triple click a line, and holding the pointer above or below
+// the screen scrolls it. body is where the screen is drawn, scaled by z; res
+// is the window's interaction, pressed only if the press was on the screen.
+term_mouse :: proc(t: ^Term, body: ui.Rect, z: f32, res: ui.Interaction) {
+	if !res.pressed && !t.selecting do return
+	s := ui.ctx.scale
+	p := (ui.ctx.mouse - {body.x, body.y}) / z // points from the surface's corner
+	pos := gt.Surface_Position{f64(p.x * s), f64(p.y * s)}
+	cell := gt.Point_Coordinate{
+		u16(clamp(math.floor((p.x - PAD) / char_w), 0, f32(t.size.x) - 1)),
+		u32(clamp(math.floor((p.y - PAD) / line_h), 0, f32(t.size.y) - 1)),
+	}
+	ref: gt.Grid_Ref
+	if gt.terminal_grid_ref(t.vt, {tag = .Viewport, value = {coordinate = cell}}, &ref) != .Success do return
+	geometry := gt.Gesture_Geometry{
+		columns       = u32(t.size.x),
+		cell_width    = u32(math.round(char_w * s)),
+		padding_left  = u32(math.round(PAD * s)),
+		screen_height = u32(body.h / z * s),
+	}
+	events := &gesture_events
+	set :: gt.selection_gesture_event_set
+	sel: gt.Selection
+
+	if res.pressed {
+		t.selecting, t.drag_at, t.tick_at = true, ui.ctx.mouse, ui.ctx.time
+		time := u64(ui.ctx.time * 1e9)
+		set(events[.Press], .Ref, &ref)
+		set(events[.Press], .Position, &pos)
+		set(events[.Press], .Time_Ns, &time)
+		term_select(t, gt.selection_gesture_event(t.gesture, t.vt, events[.Press], &sel), &sel)
+		return
+	}
+	if !ui.ctx.mouse_down[0] {
+		set(events[.Release], .Ref, &ref)
+		gt.selection_gesture_event(t.gesture, t.vt, events[.Release], nil)
+		t.selecting = false
+		return
+	}
+	if ui.ctx.mouse != t.drag_at {
+		t.drag_at = ui.ctx.mouse
+		set(events[.Drag], .Ref, &ref)
+		set(events[.Drag], .Position, &pos)
+		set(events[.Drag], .Geometry, &geometry)
+		term_select(t, gt.selection_gesture_event(t.gesture, t.vt, events[.Drag], &sel), &sel)
+	}
+	// Held above or below the screen: scroll a row at a time, and keep frames coming.
+	scroll: gt.Gesture_Autoscroll
+	gt.selection_gesture_get(t.gesture, t.vt, .Autoscroll, &scroll)
+	if scroll == .None do return
+	TICK :: 1.0 / 25
+	if ui.ctx.time - t.tick_at >= TICK {
+		t.tick_at = ui.ctx.time
+		set(events[.Autoscroll_Tick], .Viewport, &cell)
+		set(events[.Autoscroll_Tick], .Position, &pos)
+		set(events[.Autoscroll_Tick], .Geometry, &geometry)
+		t.stale = true // the viewport moved
+		term_select(t, gt.selection_gesture_event(t.gesture, t.vt, events[.Autoscroll_Tick], &sel), &sel)
+	}
+	ui.wake_after(TICK - (ui.ctx.time - t.tick_at))
+}
+
+// Makes sel the terminal's selection if the gesture made one (r is
+// Success), or clears it if the gesture made none (No_Value).
+term_select :: proc(t: ^Term, r: gt.Result, sel: ^gt.Selection) {
+	if r == .Success {
+		gt.terminal_set(t.vt, .Selection, sel)
+		t.stale = true
+	} else if r == .No_Value {
+		term_unselect(t)
+	}
+}
+
+term_unselect :: proc(t: ^Term) {
+	sel: gt.Selection
+	if gt.terminal_get(t.vt, .Selection, &sel) != .Success do return // none: nothing to redraw
+	gt.terminal_set(t.vt, .Selection, nil)
+	t.stale = true
+}
+
+// Puts the selected text on the clipboard, wrapped lines joined and trailing
+// blanks trimmed, and returns it (in the temp allocator). Empty if nothing
+// is selected.
+term_copy :: proc(t: ^Term) -> string {
+	sel: gt.Selection
+	if gt.terminal_get(t.vt, .Selection, &sel) != .Success do return ""
+	f: gt.Formatter
+	if gt.formatter_terminal_new(nil, &f, t.vt) != .Success do return ""
+	defer gt.formatter_free(f)
+	unwrap := true
+	gt.formatter_set(f, .Unwrap, &unwrap)
+	gt.formatter_set(f, .Selection, &sel)
+	n: uint
+	if gt.formatter_format_buf(f, nil, 0, &n) != .Out_Of_Space do return "" // an error, or no text
+	buf := make([]u8, n, context.temp_allocator)
+	if gt.formatter_format_buf(f, raw_data(buf), n, &n) != .Success do return ""
+	glass.clipboard_set(string(buf[:n]))
+	return string(buf[:n])
+}
+
 // The ghostty key for a glass key, and whether it types no text of its own.
 key_map :: proc(k: glass.Key) -> (gt.Key, bool) {
 	#partial switch k {
@@ -320,6 +458,9 @@ term_sync :: proc(t: ^Term) {
 		gt.render_state_row_get(t.rows, .Cells, &t.cells)
 		row := t.grid[int(y) * t.cols:][:t.cols]
 		defer line_make(&t.lines[y], row)
+		rsel := gt.Row_Selection{size = size_of(gt.Row_Selection)}
+		t.lines[y].sel = nil
+		if gt.render_state_row_get(t.rows, .Selection, &rsel) == .Success do t.lines[y].sel = [2]u16{rsel.start_x, rsel.end_x}
 		for &c in row {
 			c = {}
 			if !gt.render_state_row_cells_next(t.cells) do continue
@@ -396,6 +537,7 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 	if t.cols == 0 do return
 
 	cw, lh := char_w * z, line_h * z
+	sel_color := ui.alpha(th.accent, 0.35) // under the text, so it keeps its colors
 	o := [2]f32{body.x + PAD * z, body.y + PAD * z}
 	regular := ui.Text_Style{size = MONO.size * z, font = .Mono, cell = cw}
 	bold := regular
@@ -415,6 +557,7 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 			else do corners[2], corners[3] = 0, 0
 			ui.draw_box(r, color(b.color), corners)
 		}
+		if s, ok := l.sel.?; ok do ui.draw_rect({o.x + f32(s[0]) * cw, ry, f32(s[1] - s[0] + 1) * cw, lh}, sel_color)
 		for r in l.runs {
 			cx := o.x + f32(r.x) * cw
 			fc := ui.alpha(color(r.color), 0.6) if .Faint in r.flags else color(r.color)
@@ -474,6 +617,7 @@ ANSI_LIGHT :: [16]u32{0x2b2b30, 0xc8373a, 0x1a9254, 0xa86f00, 0x2f6fdb, 0xa83c96
 
 Winsize :: struct { row, col, xpixel, ypixel: u16 }
 TIOCSWINSZ :: 0x80087467
+PROC_PIDVNODEPATHINFO :: 9
 
 foreign import system "system:System.framework"
 
@@ -485,5 +629,7 @@ foreign system {
 	forkpty :: proc(master: ^c.int, name: cstring, termp: rawptr, winp: ^Winsize) -> posix.pid_t ---
 	execve  :: proc(path: cstring, argv, envp: [^]cstring) -> c.int ---
 	chdir   :: proc(path: cstring) -> c.int ---
+	fchdir  :: proc(fd: posix.FD) -> c.int ---
 	_exit   :: proc(status: c.int) -> ! ---
+	proc_pidinfo :: proc(pid, flavor: c.int, arg: u64, buffer: rawptr, size: c.int) -> c.int ---
 }

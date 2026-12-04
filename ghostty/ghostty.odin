@@ -117,6 +117,48 @@ Mode_Config :: struct { mode: Mode, value: bool }
 Write_Pty_Fn :: #type proc "c" (t: Terminal, userdata: rawptr, data: [^]u8, len: uint)
 
 // ---------------------------------------------------------------------------
+// Places and selections
+
+// A cell, as the page that holds it. Good until the terminal next changes.
+Grid_Ref :: struct { node: rawptr, x, y: u16 }
+
+Point_Tag :: enum i32 { Active, Viewport, Screen, History }
+Point_Coordinate :: struct { x: u16, y: u32 }
+Point :: struct {
+	tag:   Point_Tag,
+	value: struct #raw_union { coordinate: Point_Coordinate, _: [2]u64 },
+}
+
+// Both ends included; start is where the drag began, so it may come after end.
+Selection :: struct { start, end: Grid_Ref, rectangle: bool }
+
+Surface_Position :: struct { x, y: f64 } // pixels from the surface's top left
+
+// A gesture turns pointer events into selections: a drag selects cells, two
+// clicks a word, three a line. Each event type is its own reusable object.
+Selection_Gesture       :: distinct rawptr
+Selection_Gesture_Event :: distinct rawptr
+
+Gesture_Event_Type :: enum i32 { Press, Release, Drag, Autoscroll_Tick, Deep_Press }
+
+Gesture_Event_Option :: enum i32 {
+	Invalid, Ref, Position, Repeat_Distance, Time_Ns, Repeat_Interval_Ns,
+	Word_Boundary_Codepoints, Behaviors, Rectangle, Geometry, Viewport,
+}
+
+Gesture_Data       :: enum i32 { Invalid, Click_Count, Dragged, Autoscroll, Behavior, Anchor }
+Gesture_Autoscroll :: enum i32 { None, Up, Down }
+
+// In surface pixels. screen_height is the whole surface's: a drag above or
+// below it asks for autoscroll.
+Gesture_Geometry :: struct { columns, cell_width, padding_left, screen_height: u32 }
+
+Formatter :: distinct rawptr
+
+// Plain text by default; Unwrap and Trim both on give what Ghostty copies.
+Formatter_Option :: enum i32 { Invalid, Emit, Unwrap, Trim, Selection, Extras }
+
+// ---------------------------------------------------------------------------
 // Render state
 
 Dirty :: enum i32 { False, Partial, Full }
@@ -132,6 +174,9 @@ Render_Data :: enum i32 {
 Render_Option :: enum i32 { Invalid, Dirty, Overscan }
 
 Row_Data :: enum i32 { Invalid, Dirty, Raw, Cells, Selection, Cells_Raw, Viewport_Y, Id }
+
+// The selected columns of a row, both included. No_Value when none are.
+Row_Selection :: struct { size: uint, start_x, end_x: u16 }
 
 Cell_Data :: enum i32 {
 	Invalid, Raw, Style, Graphemes_Len, Graphemes_Buf, Bg_Color, Fg_Color, Selected,
@@ -212,6 +257,24 @@ foreign lib {
 	terminal_get             :: proc(t: Terminal, data: Terminal_Data, out: rawptr) -> Result ---
 	terminal_vt_write        :: proc(t: Terminal, data: [^]u8, len: uint) ---
 	terminal_scroll_viewport :: proc(t: Terminal, behavior: Scroll_Viewport) -> Result ---
+	terminal_grid_ref        :: proc(t: Terminal, point: Point, out: ^Grid_Ref) -> Result ---
+
+	// The selection a gesture makes is not the terminal's until it is set as
+	// its Selection option. Release events never make one (No_Value).
+	selection_gesture_new       :: proc(allocator: ^Allocator, out: ^Selection_Gesture) -> Result ---
+	selection_gesture_free      :: proc(g: Selection_Gesture, t: Terminal) ---
+	selection_gesture_reset     :: proc(g: Selection_Gesture, t: Terminal) ---
+	selection_gesture_get       :: proc(g: Selection_Gesture, t: Terminal, data: Gesture_Data, out: rawptr) -> Result ---
+	selection_gesture_event_new  :: proc(allocator: ^Allocator, out: ^Selection_Gesture_Event, type: Gesture_Event_Type) -> Result ---
+	selection_gesture_event_free :: proc(e: Selection_Gesture_Event) ---
+	selection_gesture_event_set  :: proc(e: Selection_Gesture_Event, option: Gesture_Event_Option, value: rawptr) -> Result ---
+	selection_gesture_event      :: proc(g: Selection_Gesture, t: Terminal, e: Selection_Gesture_Event, out: ^Selection) -> Result ---
+
+	formatter_terminal_new :: proc(allocator: ^Allocator, out: ^Formatter, t: Terminal) -> Result ---
+	formatter_set          :: proc(f: Formatter, option: Formatter_Option, value: rawptr) -> Result ---
+	// With buf nil, Out_Of_Space and the size it needs in out_written.
+	formatter_format_buf   :: proc(f: Formatter, buf: [^]u8, buf_len: uint, out_written: ^uint) -> Result ---
+	formatter_free         :: proc(f: Formatter) ---
 
 	render_state_new    :: proc(allocator: ^Allocator, out: ^Render_State) -> Result ---
 	render_state_free   :: proc(s: Render_State) ---

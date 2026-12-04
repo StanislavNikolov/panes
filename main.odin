@@ -17,8 +17,11 @@ The overview pulls every window into a grid, springboard style: each window
 is drawn at a mix of where it lives and its grid cell, scaled with its content.
 */
 
+import "core:fmt"
 import "core:math"
 import "core:slice"
+import "core:strings"
+import "core:unicode/utf8"
 import ui "../058-frost/frost"
 import glass "../058-frost/glass/glass"
 
@@ -192,12 +195,14 @@ layout :: proc(n: ^Node, r: ui.Rect) {
 	}
 }
 
-// Opens a window to the right of `at` in a Row, below it in a Column.
+// Opens a window to the right of `at` in a Row, below it in a Column. Its
+// shell starts in the focused window's folder.
 open_window :: proc(at: ^Node, kind: Kind) {
+	dir := term_cwd(focused.term) if focused != nil else ""
 	next_num += 1
 	w := new(Node)
 	w.kind, w.num = .Window, next_num
-	w.term = term_open()
+	w.term = term_open(dir)
 	w.life.to = 1
 	append(&windows, w)
 	attach(w, at, kind, true)
@@ -307,11 +312,29 @@ keys :: proc() {
 
 	// The rest of the typing goes to the focused terminal. Command shortcuts stay the app's.
 	if overview || focused == nil do return
+	if ui.shortcut(.C) do if text := term_copy(focused.term); text != "" do toast_copied(text)
 	if ui.shortcut(.V) do term_paste(focused.term, glass.clipboard_get(context.temp_allocator))
+	typed := len(ui.ctx.text_input) > 0
 	for &e in ui.ctx.keys { // F12 stays frost's: its frame-time overlay
-		if e.key != .none && e.key != .f12 && .Super not_in e.modifiers && term_key(focused.term, e.key, e.modifiers, e.repeat) do ui.consume(&e)
+		if e.key != .none && e.key != .f12 && .Super not_in e.modifiers && term_key(focused.term, e.key, e.modifiers, e.repeat) {
+			ui.consume(&e)
+			typed = true
+		}
 	}
 	term_text(focused.term, ui.ctx.text_input[:])
+	if typed do term_unselect(focused.term) // typing replaces what was selected, as in Ghostty
+}
+
+// Says what was copied: a short line itself, more as a count of lines.
+toast_copied :: proc(text: string) {
+	lines := strings.count(text, "\n") + 1
+	msg: string
+	switch {
+	case lines > 1:                       msg = fmt.tprintf("Copied %d lines", lines)
+	case utf8.rune_count(text) <= 40:     msg = fmt.tprintf("Copied “%s”", text)
+	case:                                 msg = fmt.tprintf("Copied %d characters", utf8.rune_count(text))
+	}
+	ui.push_toast(msg, .Success, 1.5)
 }
 
 // Focuses the nearest window in direction d, preferring ones in line.
@@ -618,6 +641,13 @@ draw_window :: proc(w: ^Node) {
 	ui.draw_text_in({d.x + 28 * z, d.y, d.w, th}, title, {size = 12 * z, weight = .Medium}, t.text if w == focused else t.text_muted)
 
 	body := ui.Rect{d.x, d.y + th + 1, d.w, d.h - th - 1}
+	if !overview && !w.closing {
+		on_screen := ui.contains(body, ui.ctx.mouse)
+		if res.hovered && on_screen && moving == nil do ui.set_cursor(.IBeam)
+		sres := res
+		sres.pressed = res.pressed && on_screen // a press on the title bar moves the window instead
+		term_mouse(w.term, body, z, sres)
+	}
 	ui.push_clip(body)
 	term_draw(w.term, body, z, radius, w == focused && !overview)
 	ui.pop_clip()
