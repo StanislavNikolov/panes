@@ -30,7 +30,7 @@ PAD     :: f32(6)
 TITLE_H :: f32(30)
 GAP     :: f32(10)
 BAR_H   :: f32(44)
-MONO    :: ui.Text_Style{size = 12, font = .Mono}
+TEXT    :: f32(12) // the terminals' text size, until ⌘+ and ⌘- change it
 
 Kind :: enum u8 { Window, Row, Column }
 
@@ -67,6 +67,7 @@ follow:   bool    // scroll the focused window into view after the next layout
 drawn:    ^Node   // the focus the last frame started with
 overview: bool
 ov:       Spring  // 0 tiled, 1 overview
+mono      := ui.Text_Style{size = TEXT, font = .Mono} // every terminal's text
 
 // The strip scrolled by hand (a swipe, the minimap, a window held at an
 // edge). It snaps to a window edge once that stops.
@@ -111,8 +112,8 @@ init :: proc() {
 frame :: proc() {
 	t := &ui.ctx.theme
 	s := ui.ctx.scale
-	char_w = math.round(ui.measure_text("0", MONO) * s) / s
-	line_h = math.round(ui.font_line_height(MONO) * s) / s
+	char_w = math.round(ui.measure_text("0", mono) * s) / s
+	line_h = math.round(ui.font_line_height(mono) * s) / s
 	win_w = math.round(char_w * COLS + 2 * PAD)
 	view = {0, BAR_H, ui.ctx.size.x, ui.ctx.size.y - BAR_H}
 
@@ -305,6 +306,11 @@ keys :: proc() {
 	for w in windows do if !w.closing && w.term.dead do close_window(w) // its shell exited
 	if ui.shortcut(.O) || overview && (ui.key_pressed(.escape) || ui.key_pressed(.enter)) do toggle_overview()
 	if ui.shortcut(.N) do open_window(top_level(focused), .Row)
+	// ⌘+ (with or without Shift: the key is =), ⌘- and ⌘0 size the text of
+	// every terminal. Windows stay 100 columns wide, so the strip grows with it.
+	if ui.shortcut(.equals) || ui.shortcut(.equals, {ui.PRIMARY, .Shift}) do mono.size = min(mono.size + 1, 32)
+	if ui.shortcut(.minus) do mono.size = max(mono.size - 1, 8)
+	if ui.shortcut(.num0) do mono.size = TEXT
 	if focused != nil {
 		if ui.shortcut(.D) do open_window(focused, .Row)
 		if ui.shortcut(.D, {ui.PRIMARY, .Shift}) do open_window(focused, .Column)
@@ -376,6 +382,10 @@ reveal :: proc(w: ^Node) {
 
 // Sideways scrolling moves the strip with the fingers, past the ends with
 // resistance. When it stops, the strip settles on the nearest window edge.
+// Momentum, once the fingers have lifted, carries the strip only a little
+// past an end, slowing hard, and the strip springs back as soon as the
+// fingers' last movement is 0.12 s old: momentum would otherwise hold it out
+// there until it ran out.
 carousel :: proc() {
 	if dragging() { // a window held near an edge scrolls the strip
 		m := ui.ctx.mouse.x
@@ -390,9 +400,18 @@ carousel :: proc() {
 	d := ui.ctx.scroll_px
 	if !overview && abs(d.x) > abs(d.y) && ui.contains(view, ui.ctx.mouse) {
 		dx := -d.x
-		if cam.x + dx < 0 || cam.x + dx > max_cam do dx *= 0.35
-		cam = {x = cam.x + dx, to = cam.x + dx}
-		swipe.at, swipe.on = ui.ctx.time, true
+		past := cam.x + dx < 0 || cam.x + dx > max_cam
+		if past && ui.ctx.scroll_momentum {
+			if swipe.on { // not springing back yet
+				over := max(-cam.x, cam.x - max_cam, 0) // how far past the end it is already
+				dx *= 0.35 * max(1 - over / 60, 0)
+				cam = {x = cam.x + dx, to = cam.x + dx}
+			}
+		} else {
+			if past do dx *= 0.35
+			cam = {x = cam.x + dx, to = cam.x + dx}
+			swipe.at, swipe.on = ui.ctx.time, true
+		}
 	}
 	if !swipe.on {
 		cam.to = clamp(cam.to, 0, max_cam)

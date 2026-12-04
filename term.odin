@@ -10,6 +10,10 @@ asked for. Nothing polls, so an idle terminal costs nothing.
 The screen is drawn from a copy of its cells, and only the rows libghostty
 marks as changed are read again, so a frame costs nothing for a terminal that
 has not changed, and a few rows for one that has.
+
+Scrolling moves by pixels, not rows: the viewport moves by whole rows, and
+the screen is drawn shifted up by what is left of a row, the row under the
+viewport showing at the bottom. Once the scrolling stops it settles on a row.
 */
 
 import "base:runtime"
@@ -36,7 +40,10 @@ Term :: struct {
 	source: cf.dispatch_source_t, // reads fd on the main queue
 	size:   [2]u16,  // columns, rows
 	dark:   Maybe(bool), // the theme its colors were set for
-	scroll: f32,     // rows scrolled by the wheel and not yet applied
+	scroll: f32,     // rows scrolled by the wheel and not yet sent (the alternate screen)
+	shift:  f32,     // 0 to 1: how far up the screen is drawn, in rows, when scrolled between rows
+	scrolled_at: f64, // when the wheel last moved it
+	below:  gt.Render_State, // the screen a row further down, for the row under the viewport
 	dead:   bool,    // the shell exited
 	held:   f64,     // when the program began holding the screen (mode 2026), 0 if it is not
 
@@ -49,8 +56,8 @@ Term :: struct {
 	// The copy of the screen it is drawn from.
 	stale:  bool,    // the terminal changed since the copy was made
 	cols:   int,
-	grid:   []Cell,  // rows of cols
-	lines:  []Line,  // what each row draws, made from its cells
+	grid:   []Cell,  // rows of cols, and the row under the viewport
+	lines:  []Line,  // what each of them draws, made from its cells
 	colors: gt.Render_Colors,
 	cursor: gt.Render_Cursor,
 }
@@ -100,6 +107,7 @@ term_open :: proc(dir := "") -> ^Term {
 	gt.terminal_set(t.vt, .Userdata, t)
 	gt.terminal_set(t.vt, .Write_Pty, rawptr(write_pty))
 	gt.render_state_new(nil, &t.rs)
+	gt.render_state_new(nil, &t.below)
 	gt.render_state_row_iterator_new(nil, &t.rows)
 	gt.render_state_row_cells_new(nil, &t.cells)
 	gt.selection_gesture_new(nil, &t.gesture)
@@ -157,6 +165,7 @@ term_free :: proc(t: ^Term) {
 	gt.render_state_row_cells_free(t.cells)
 	gt.render_state_row_iterator_free(t.rows)
 	gt.render_state_free(t.rs)
+	gt.render_state_free(t.below)
 	gt.selection_gesture_free(t.gesture, t.vt)
 	gt.terminal_free(t.vt)
 	delete(t.grid)
@@ -230,20 +239,54 @@ term_title :: proc(t: ^Term) -> string {
 // Scrolls by rows (positive: back into the scrollback). Full-screen programs
 // such as less and vim have no scrollback, so they get arrow keys instead.
 term_scroll :: proc(t: ^Term, rows: f32) {
-	t.scroll += rows
-	n := int(t.scroll)
-	if n == 0 do return
-	t.scroll -= f32(n)
 	screen: gt.Screen
 	gt.terminal_get(t.vt, .Active_Screen, &screen)
 	if screen == .Alternate {
+		t.scroll += rows
+		n := int(t.scroll)
+		t.scroll -= f32(n)
 		for _ in 0..<abs(n) do term_key(t, .arrow_up if n > 0 else .arrow_down, {}, false)
 		return
 	}
-	v := gt.Scroll_Viewport{tag = .Delta}
-	v.value.delta = -n
-	gt.terminal_scroll_viewport(t.vt, v)
+	scroll_to(t, scrolled_back(t) + rows)
+	t.scrolled_at = ui.ctx.time
+}
+
+// How far the screen is scrolled back, in rows.
+scrolled_back :: proc(t: ^Term) -> f32 {
+	sb: gt.Scrollbar
+	gt.terminal_get(t.vt, .Scrollbar, &sb)
+	return f32(sb.total - sb.offset - sb.len) - t.shift
+}
+
+// Scrolls to rows back from the bottom: the viewport to the next whole row
+// back, and the screen drawn up by the rest.
+scroll_to :: proc(t: ^Term, rows: f32) {
+	sb: gt.Scrollbar
+	gt.terminal_get(t.vt, .Scrollbar, &sb)
+	at := clamp(rows, 0, f32(sb.total - sb.len))
+	n := math.ceil(at - 0.001) // within a thousandth of a row is on it
+	if back := f32(sb.total - sb.offset - sb.len); n != back {
+		v := gt.Scroll_Viewport{tag = .Delta}
+		v.value.delta = int(back - n)
+		gt.terminal_scroll_viewport(t.vt, v)
+	}
+	t.shift = max(n - at, 0)
 	t.stale = true
+}
+
+// Once the scrolling has stopped, a screen between rows glides to the nearer one.
+settle :: proc(t: ^Term) {
+	if t.shift == 0 do return
+	if wait := t.scrolled_at + 0.1 - ui.ctx.time; wait > 0 {
+		ui.wake_after(wait)
+		return
+	}
+	at := scrolled_back(t)
+	to := math.round(at)
+	if abs(to - at) > 0.01 do to = at + (to - at) * min(ui.ctx.dt * 20, 1)
+	scroll_to(t, to)
+	ui.request_redraw()
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +346,7 @@ term_mouse :: proc(t: ^Term, body: ui.Rect, z: f32, pressed: bool) {
 	pos := gt.Surface_Position{f64(p.x * s), f64(p.y * s)}
 	cell := gt.Point_Coordinate{
 		u16(clamp(math.floor((p.x - PAD) / char_w), 0, f32(t.size.x) - 1)),
-		u32(clamp(math.floor((p.y - PAD) / line_h), 0, f32(t.size.y) - 1)),
+		u32(clamp(math.floor((p.y - PAD) / line_h + t.shift), 0, f32(t.size.y) - 1)),
 	}
 	ref: gt.Grid_Ref
 	if gt.terminal_grid_ref(t.vt, {tag = .Viewport, value = {coordinate = cell}}, &ref) != .Success do return
@@ -458,51 +501,71 @@ term_sync :: proc(t: ^Term) {
 	cols, rows: u16
 	gt.render_state_get(t.rs, .Cols, &cols)
 	gt.render_state_get(t.rs, .Rows, &rows)
-	if int(cols) != t.cols || int(cols) * int(rows) != len(t.grid) { // a new size, or new colors
+	if int(cols) != t.cols || int(cols) * (int(rows) + 1) != len(t.grid) { // a new size, or new colors
 		delete(t.grid)
 		for &l in t.lines do line_free(&l)
 		delete(t.lines)
-		t.cols, t.grid, t.lines = int(cols), make([]Cell, int(cols) * int(rows)), make([]Line, int(rows))
+		t.cols, t.grid, t.lines = int(cols), make([]Cell, int(cols) * (int(rows) + 1)), make([]Line, int(rows) + 1)
 		full := gt.Dirty.Full
 		gt.render_state_set(t.rs, .Dirty, &full)
 	}
 	gt.render_state_get(t.rs, .Row_Iterator, &t.rows)
 	y: u16
 	for gt.render_state_row_iterator_next_dirty(t.rows, &y) {
-		if int(y) >= len(t.lines) do continue
-		gt.render_state_row_get(t.rows, .Cells, &t.cells)
-		row := t.grid[int(y) * t.cols:][:t.cols]
-		defer line_make(&t.lines[y], row)
-		rsel := gt.Row_Selection{size = size_of(gt.Row_Selection)}
-		t.lines[y].sel = nil
-		if gt.render_state_row_get(t.rows, .Selection, &rsel) == .Success do t.lines[y].sel = [2]u16{rsel.start_x, rsel.end_x}
-		for &c in row {
-			c = {}
-			if !gt.render_state_row_cells_next(t.cells) do continue
-			if gt.render_state_row_cells_get(t.cells, .Bg_Color, &c.bg) == .Success do c.flags += {.Bg}
-			if gt.render_state_row_cells_get(t.cells, .Fg_Color, &c.fg) != .Success do c.fg = t.colors.foreground
-			style: gt.Style
-			styled: bool
-			gt.render_state_row_cells_get(t.cells, .Has_Styling, &styled)
-			if styled do gt.render_state_row_cells_get(t.cells, .Style, &style)
-			if .Inverse in style.flags {
-				c.fg, c.bg = c.bg if .Bg in c.flags else t.colors.background, c.fg
-				c.flags += {.Bg}
-			}
-			if .Bold in style.flags do c.flags += {.Bold}
-			if .Faint in style.flags do c.flags += {.Faint}
-			if gt.underline(style) != 0 do c.flags += {.Underline}
-			if .Invisible in style.flags do continue
-			buf: [32]u8
-			text := gt.Buffer{ptr = &buf[0], cap = len(buf)}
-			gt.render_state_row_cells_get(t.cells, .Graphemes_Utf8, &text)
-			n := int(text.len)
-			if n > len(c.text) do _, n = utf8.decode_rune(buf[:n]) // too long a cluster: its first character
-			copy(c.text[:], buf[:n])
-			c.n = u8(n)
-		}
+		if y < rows do read_row(t, int(y))
 	}
 	gt.render_state_clean(t.rs)
+
+	// Scrolled between rows: the row under the viewport shows at the bottom.
+	// It is the last row of a second render state, made with the viewport a
+	// row further down for a moment.
+	if t.shift > 0 {
+		v := gt.Scroll_Viewport{tag = .Delta}
+		v.value.delta = 1
+		gt.terminal_scroll_viewport(t.vt, v)
+		gt.render_state_update(t.below, t.vt)
+		v.value.delta = -1
+		gt.terminal_scroll_viewport(t.vt, v)
+		gt.render_state_get(t.below, .Row_Iterator, &t.rows)
+		for _ in 0..<rows do gt.render_state_row_iterator_next(t.rows)
+		read_row(t, int(rows))
+		gt.render_state_clean(t.below)
+	}
+}
+
+// Reads the row the iterator is on into row y of the copy.
+read_row :: proc(t: ^Term, y: int) {
+	gt.render_state_row_get(t.rows, .Cells, &t.cells)
+	row := t.grid[y * t.cols:][:t.cols]
+	defer line_make(&t.lines[y], row)
+	rsel := gt.Row_Selection{size = size_of(gt.Row_Selection)}
+	t.lines[y].sel = nil
+	if gt.render_state_row_get(t.rows, .Selection, &rsel) == .Success do t.lines[y].sel = [2]u16{rsel.start_x, rsel.end_x}
+	for &c in row {
+		c = {}
+		if !gt.render_state_row_cells_next(t.cells) do continue
+		if gt.render_state_row_cells_get(t.cells, .Bg_Color, &c.bg) == .Success do c.flags += {.Bg}
+		if gt.render_state_row_cells_get(t.cells, .Fg_Color, &c.fg) != .Success do c.fg = t.colors.foreground
+		style: gt.Style
+		styled: bool
+		gt.render_state_row_cells_get(t.cells, .Has_Styling, &styled)
+		if styled do gt.render_state_row_cells_get(t.cells, .Style, &style)
+		if .Inverse in style.flags {
+			c.fg, c.bg = c.bg if .Bg in c.flags else t.colors.background, c.fg
+			c.flags += {.Bg}
+		}
+		if .Bold in style.flags do c.flags += {.Bold}
+		if .Faint in style.flags do c.flags += {.Faint}
+		if gt.underline(style) != 0 do c.flags += {.Underline}
+		if .Invisible in style.flags do continue
+		buf: [32]u8
+		text := gt.Buffer{ptr = &buf[0], cap = len(buf)}
+		gt.render_state_row_cells_get(t.cells, .Graphemes_Utf8, &text)
+		n := int(text.len)
+		if n > len(c.text) do _, n = utf8.decode_rune(buf[:n]) // too long a cluster: its first character
+		copy(c.text[:], buf[:n])
+		c.n = u8(n)
+	}
 }
 
 line_make :: proc(l: ^Line, row: []Cell) {
@@ -545,6 +608,7 @@ line_free :: proc(l: ^Line) { delete(l.bgs); delete(l.runs); delete(l.text) }
 // Draws the screen into body, the bottom of a window with corners of radius,
 // scaled by z.
 term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
+	settle(t)
 	term_sync(t)
 	th := &ui.ctx.theme
 	colors, cursor := &t.colors, &t.cursor
@@ -553,12 +617,18 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 
 	cw, lh := char_w * z, line_h * z
 	sel_color := ui.alpha(th.accent, 0.35) // under the text, so it keeps its colors
-	o := [2]f32{body.x + PAD * z, body.y + PAD * z}
-	regular := ui.Text_Style{size = MONO.size * z, font = .Mono, cell = cw}
+	o := [2]f32{body.x + PAD * z, body.y + (PAD - t.shift * line_h) * z}
+	lines := t.lines[:len(t.lines) - (0 if t.shift > 0 else 1)] // the row under the viewport only when it shows
+	// Between rows, the rows slide under the edges of the grid, not into the
+	// padding around it: there a row would show before it is drawn.
+	between := t.shift > 0
+	if between do ui.push_clip({body.x, body.y + PAD * z, body.w, f32(len(t.lines) - 1) * lh})
+	defer if between do ui.pop_clip()
+	regular := ui.Text_Style{size = mono.size * z, font = .Mono, cell = cw}
 	bold := regular
 	bold.weight = .Bold
 	clip := ui.clip_rect()
-	for &l, y in t.lines {
+	for &l, y in lines {
 		ry := o.y + f32(y) * lh
 		if ry > clip.y + clip.h || ry + lh < clip.y do continue
 		// Backgrounds on the edge of the grid fill the padding next to them too.
@@ -568,7 +638,7 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 			if b.x == 0 do r.x, r.w, corners[3] = body.x, r.w + r.x - body.x, radius
 			if y == 0 do r.y, r.h = body.y, r.h + ry - body.y
 			if int(b.x + b.n) == t.cols do r.w, corners[2] = body.x + body.w - r.x, radius
-			if y == len(t.lines) - 1 do r.h = body.y + body.h - r.y
+			if y == len(lines) - 1 do r.h = body.y + body.h - r.y
 			else do corners[2], corners[3] = 0, 0
 			ui.draw_box(r, color(b.color), corners)
 		}
@@ -586,7 +656,7 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 
 	// The cursor, over its cell.
 	x, y := int(cursor.viewport_x), int(cursor.viewport_y)
-	if !cursor.visible || !cursor.viewport_has_value || y >= len(t.lines) || x >= t.cols do return
+	if !cursor.visible || !cursor.viewport_has_value || y >= len(t.lines) - 1 || x >= t.cols do return
 	c := t.grid[y * t.cols + x]
 	r := ui.Rect{o.x + f32(x) * cw, o.y + f32(y) * lh, cw, lh}
 	cc := color(colors.cursor) if colors.cursor_has_value else th.accent

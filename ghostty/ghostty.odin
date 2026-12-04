@@ -107,6 +107,9 @@ Scroll_Viewport :: struct {
 	value: struct #raw_union { delta: int, row: uint, delta_prompt: int, _: [2]u64 },
 }
 
+// Where the viewport is in the screen and its scrollback, in rows.
+Scrollbar :: struct { total, offset, len: u64 }
+
 // A mode number, with bit 15 set for ANSI modes rather than DEC private ones.
 Mode :: distinct u16
 mode :: proc "contextless" (value: u16, ansi := false) -> Mode { return Mode(value | u16(ansi) << 15) }
