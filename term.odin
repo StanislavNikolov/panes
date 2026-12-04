@@ -133,12 +133,12 @@ term_send :: proc "contextless" (t: ^Term, data: []u8) {
 
 // Fits the terminal to a window of size w x h (without its title bar).
 term_fit :: proc(t: ^Term, w, h: f32) {
-	size := [2]u16{u16(max((w - 2 * PAD) / char_w + 0.01, 1)), u16(max((h - 2 * PAD) / LINE_H + 0.01, 1))}
+	size := [2]u16{u16(max((w - 2 * PAD) / char_w + 0.01, 1)), u16(max((h - 2 * PAD) / line_h + 0.01, 1))}
 	if size == t.size do return
 	t.size = size
 	s := ui.ctx.scale
-	gt.terminal_resize(t.vt, size.x, size.y, u32(char_w * s), u32(LINE_H * s))
-	ws := Winsize{size.y, size.x, u16(f32(size.x) * char_w * s), u16(f32(size.y) * LINE_H * s)}
+	gt.terminal_resize(t.vt, size.x, size.y, u32(char_w * s), u32(line_h * s))
+	ws := Winsize{size.y, size.x, u16(f32(size.x) * char_w * s), u16(f32(size.y) * line_h * s)}
 	darwin.syscall_ioctl(c.int(t.fd), TIOCSWINSZ, &ws)
 }
 
@@ -260,9 +260,9 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 	gt.render_state_get(t.rs, .Colors, &colors)
 	ui.draw_box(body, color(colors.background), {0, 0, radius, radius})
 
-	cw, lh := char_w * z, LINE_H * z
+	cw, lh := char_w * z, line_h * z
 	o := [2]f32{body.x + PAD * z, body.y + PAD * z}
-	regular := ui.Text_Style{size = MONO.size * z, font = .Mono}
+	regular := ui.Text_Style{size = MONO.size * z, font = .Mono, cell = cw}
 	bold := regular
 	bold.weight = .Bold
 

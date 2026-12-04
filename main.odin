@@ -25,10 +25,9 @@ import glass "../058-frost/glass/glass"
 COLS    :: 100
 PAD     :: f32(6)
 TITLE_H :: f32(30)
-LINE_H  :: f32(18)
 GAP     :: f32(10)
 BAR_H   :: f32(44)
-MONO    :: ui.Text_Style{size = 12.5, font = .Mono}
+MONO    :: ui.Text_Style{size = 12, font = .Mono}
 
 Kind :: enum u8 { Window, Row, Column }
 
@@ -56,7 +55,8 @@ windows:  [dynamic]^Node // every window drawn, the closing ones too
 next_num: int
 
 view:     ui.Rect // where the windows go
-char_w:   f32
+char_w:   f32     // a terminal cell, in whole pixels as Ghostty draws them
+line_h:   f32
 win_w:    f32
 cam:      Spring  // how far the strip is scrolled
 max_cam:  f32
@@ -85,7 +85,9 @@ init :: proc() {
 
 frame :: proc() {
 	t := &ui.ctx.theme
-	char_w = ui.measure_text("0", MONO)
+	s := ui.ctx.scale
+	char_w = math.round(ui.measure_text("0", MONO) * s) / s
+	line_h = math.round(ui.font_line_height(MONO) * s) / s
 	win_w = math.round(char_w * COLS + 2 * PAD)
 	view = {0, BAR_H, ui.ctx.size.x, ui.ctx.size.y - BAR_H}
 
@@ -402,7 +404,7 @@ dividers :: proc(n: ^Node) {
 		} else {
 			b := n.children[i + 1]
 			both, shares := a.target.h + b.target.h, a.size + b.size
-			h := clamp(ui.ctx.mouse.y - GAP / 2 - a.target.y, TITLE_H + 3 * LINE_H, both - TITLE_H - 3 * LINE_H)
+			h := clamp(ui.ctx.mouse.y - GAP / 2 - a.target.y, TITLE_H + 3 * line_h, both - TITLE_H - 3 * line_h)
 			if abs(h - a.target.h) < 1 do continue
 			a.size, b.size = shares * h / both, shares * (both - h) / both
 		}
@@ -554,7 +556,7 @@ draw_window :: proc(w: ^Node) {
 		focused = w
 		toggle_overview()
 	}
-	if res.hovered && !overview && abs(ui.ctx.scroll_px.y) > abs(ui.ctx.scroll_px.x) do term_scroll(w.term, ui.ctx.scroll_px.y / LINE_H)
+	if res.hovered && !overview && abs(ui.ctx.scroll_px.y) > abs(ui.ctx.scroll_px.x) do term_scroll(w.term, ui.ctx.scroll_px.y / line_h)
 	if !w.closing do term_fit(w.term, w.target.w, w.target.h - TITLE_H)
 
 	radius := 10 + 6 * clamp(ov.x, 0, 1)
