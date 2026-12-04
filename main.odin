@@ -68,6 +68,9 @@ map_from: f32   // the pointer at the last minimap drag frame
 map_drag: bool  
 overview: bool
 resizing: bool     // a gap is held: the windows follow it without springing
+grip_right:  bool   // the held gap resizes the window on its right
+grip_off:    f32    // from the pointer to the edge being moved
+grip_anchor: f32    // that window's right edge on screen when the gap was grabbed
 moving:   ^Node    // the window held by its title bar
 grab:     [2]f32   // where it was grabbed, from its corner
 pressed:  [2]f32   // where the press began; moving starts past a few points
@@ -305,8 +308,8 @@ keys :: proc() {
 	// The rest of the typing goes to the focused terminal. Command shortcuts stay the app's.
 	if overview || focused == nil do return
 	if ui.shortcut(.V) do term_paste(focused.term, glass.clipboard_get(context.temp_allocator))
-	for &e in ui.ctx.keys {
-		if e.key != .none && .Super not_in e.modifiers && term_key(focused.term, e.key, e.modifiers, e.repeat) do ui.consume(&e)
+	for &e in ui.ctx.keys { // F12 stays frost's: its frame-time overlay
+		if e.key != .none && e.key != .f12 && .Super not_in e.modifiers && term_key(focused.term, e.key, e.modifiers, e.repeat) do ui.consume(&e)
 	}
 	term_text(focused.term, ui.ctx.text_input[:])
 }
@@ -386,34 +389,72 @@ carousel :: proc() {
 	}
 }
 
-// The gaps after windows are handles. In a Row the one after a window sets its
-// width and the strip makes room; in a Column the one between two windows
-// moves the space between them.
+// The gaps after windows are handles. Where windows fill their space (a
+// Column, or a Row with room to spare, stretched to fit), a gap moves the
+// space between its two windows and the rest stay. In a Row that scrolls,
+// the half of a gap nearer a window resizes just that one, by the edge next
+// to the gap: the left one grows to the right, the right one to the left,
+// the strip scrolling to keep its far edge still.
 dividers :: proc(n: ^Node) {
+	t := &ui.ctx.theme
 	for c in n.children do dividers(c)
+	row := n.kind == .Row
 	for a, i in n.children {
-		row := n.kind == .Row
-		if !row && i == len(n.children) - 1 do break
+		b := n.children[i + 1] if i + 1 < len(n.children) else nil
+		if !row && b == nil do break
 		r := a.target
 		r.x -= cam.x
 		r = {r.x + r.w - 2, r.y, GAP + 4, r.h} if row else {r.x, r.y + r.h - 2, r.w, GAP + 4}
 		res := ui.interact(ui.make_id(#location(), u64(uintptr(a))), r)
-		if res.hovered || res.down do ui.set_cursor(.Resize_Horizontal if row else .Resize_Vertical)
+		if !res.hovered && !res.down do continue
+		ui.set_cursor(.Resize_Horizontal if row else .Resize_Vertical)
+		trade := b != nil && (!row || a.target.w > natural_w(a) * a.size + 1)
+		right := !trade && b != nil && ui.ctx.mouse.x > r.x + r.w / 2 // which window the pointer is nearer
+		if res.pressed do grip_right = right
+		if res.down do right = grip_right && !trade
+		if row { // the edges that move light up
+			if !right do ui.draw_rect({a.target.x + a.target.w - 2 - cam.x, a.target.y, 2, a.target.h}, ui.alpha(t.accent, 0.8))
+			if right || trade do ui.draw_rect({b.target.x - cam.x, b.target.y, 2, b.target.h}, ui.alpha(t.accent, 0.8))
+		}
+		if res.pressed { // the edge keeps its distance from the pointer
+			e := (b if right else a).target
+			grip_off = (e.x - cam.x if right else e.x + e.w - cam.x) - ui.ctx.mouse.x if row else e.y + e.h - ui.ctx.mouse.y
+			grip_anchor = e.x + e.w - cam.x
+		}
 		if !res.down do continue
 		resizing = true
-		if row {
-			min_w := 20 * char_w + 2 * PAD
-			want := max(ui.ctx.mouse.x + cam.x - GAP / 2 - a.target.x, min_w)
-			if abs(want - a.target.w) < 1 do continue
-			a.size = max(a.size * want / a.target.w, min_w / natural_w(a))
-		} else {
-			b := n.children[i + 1]
-			both, shares := a.target.h + b.target.h, a.size + b.size
-			h := clamp(ui.ctx.mouse.y - GAP / 2 - a.target.y, TITLE_H + 3 * line_h, both - TITLE_H - 3 * line_h)
-			if abs(h - a.target.h) < 1 do continue
-			a.size, b.size = shares * h / both, shares * (both - h) / both
+		min_w := 20 * char_w + 2 * PAD if row else TITLE_H + 3 * line_h
+		edge := (ui.ctx.mouse.x if row else ui.ctx.mouse.y) + grip_off
+		set_w :: proc(w: ^Node, want, min_w: f32) -> bool {
+			want := max(want, min_w)
+			if abs(want - w.target.w) < 1 do return false
+			w.size = max(w.size * want / w.target.w, min_w / natural_w(w))
+			return true
 		}
-		ui.ctx.relayout = true // lay out again before drawing, so the gap stays under the pointer
+		changed: bool
+		switch {
+		case trade:
+			start, la, lb := a.target.x - cam.x, a.target.w, b.target.w
+			if !row do start, la, lb = a.target.y, a.target.h, b.target.h
+			l := clamp(edge - start, min_w, la + lb - min_w)
+			if abs(l - la) < 1 do continue
+			a.size, b.size = a.size * l / la, b.size * (la + lb - l) / lb
+			changed = true
+		case right:
+			// The strip scrolls so the window left of the gap moves with the
+			// pointer; where it cannot scroll further, that window gives or
+			// takes the difference.
+			x := clamp(a.target.x + a.target.w + GAP - edge, 0, max_cam)
+			changed = set_w(b, grip_anchor - edge, min_w)
+			changed = set_w(a, edge - GAP + x - a.target.x, min_w) || changed
+			if abs(x - cam.x) > 0.5 {
+				cam = {x = x, to = x}
+				changed = true
+			}
+		case:
+			changed = set_w(a, edge + cam.x - a.target.x, min_w)
+		}
+		if changed do ui.ctx.relayout = true // lay out again before drawing, so the edge stays under the pointer
 	}
 }
 
