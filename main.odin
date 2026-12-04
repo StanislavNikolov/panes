@@ -428,17 +428,23 @@ dividers :: proc(n: ^Node) {
 		r := a.target
 		r.x -= cam.x
 		r = {r.x + r.w - 2, r.y, GAP + 4, r.h} if row else {r.x, r.y + r.h - 2, r.w, GAP + 4}
-		res := ui.interact(ui.make_id(#location(), u64(uintptr(a))), r)
-		if !res.hovered && !res.down do continue
-		ui.set_cursor(.Resize_Horizontal if row else .Resize_Vertical)
+		id := ui.make_id(#location(), u64(uintptr(a)))
+		res := ui.interact(id, r)
+		on := res.hovered || res.down
+		// The edges fade in and out, so the gaps a scrolling strip sweeps
+		// under a still pointer barely show.
+		lit := ui.anim(id, 0, 1 if on else 0, 14)
+		if !on && lit == 0 do continue
 		trade := b != nil && (!row || a.target.w > natural_w(a) * a.size + 1)
 		right := !trade && b != nil && ui.ctx.mouse.x > r.x + r.w / 2 // which window the pointer is nearer
 		if res.pressed do grip_right = right
 		if res.down do right = grip_right && !trade
 		if row { // the edges that move light up
-			if !right do ui.draw_rect({a.target.x + a.target.w - 2 - cam.x, a.target.y, 2, a.target.h}, ui.alpha(t.accent, 0.8))
-			if right || trade do ui.draw_rect({b.target.x - cam.x, b.target.y, 2, b.target.h}, ui.alpha(t.accent, 0.8))
+			if !right do ui.draw_rect({a.target.x + a.target.w - 2 - cam.x, a.target.y, 2, a.target.h}, ui.alpha(t.accent, 0.8 * lit))
+			if right || trade do ui.draw_rect({b.target.x - cam.x, b.target.y, 2, b.target.h}, ui.alpha(t.accent, 0.8 * lit))
 		}
+		if !on do continue
+		if res.down || cam.x == cam.to do ui.set_cursor(.Resize_Horizontal if row else .Resize_Vertical) // not for gaps the strip sweeps past
 		if res.pressed { // the edge keeps its distance from the pointer
 			e := (b if right else a).target
 			grip_off = (e.x - cam.x if right else e.x + e.w - cam.x) - ui.ctx.mouse.x if row else e.y + e.h - ui.ctx.mouse.y
