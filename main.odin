@@ -257,6 +257,7 @@ keys :: proc() {
 
 // Focuses the nearest window in direction d, preferring ones in line.
 move_focus :: proc(d: [2]f32) {
+	clear(&ui.ctx.text_input) // what Option made of the key (Option-h is ˙) is not typing
 	if focused == nil do return
 	a := center(key_rect(focused))
 	best := max(f32)
