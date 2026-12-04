@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Panes — a scrolling, tiling terminal for macOS</title>
+<meta name="description" content="Panes puts your terminals side by side on a strip that scrolls. Splits, an overview of every window, a built-in editor with vim keys, and smooth scrolling at your screen's refresh rate.">
+<meta property="og:title" content="Panes — a scrolling, tiling terminal for macOS">
+<meta property="og:description" content="Terminals side by side on a strip that scrolls, instead of squeezed into one window.">
+<meta property="og:image" content="media/hero.jpg">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3Crect width='1024' height='1024' rx='230' fill='%233b3c94'/%3E%3Crect x='282' y='212' width='460' height='600' rx='56' fill='%23fff'/%3E%3Cpath d='M344 354 L372 326 L458 412 L372 498 L344 470 L402 412 Z' fill='%235658d6'/%3E%3Crect x='478' y='446' width='100' height='36' rx='10' fill='%235658d6'/%3E%3C/svg%3E">
+<style>
+	:root {
+		--bg: #0c0c10;
+		--panel: #141418;
+		--surface: #19191c;
+		--text: #ededf0;
+		--muted: #a4a5ae;
+		--faint: #6e6f7a;
+		--accent: #6a6ce6;
+		--accent-hi: #8a8cf4;
+		--border: rgba(255, 255, 255, 0.08);
+		--border-strong: rgba(255, 255, 255, 0.14);
+		--radius: 14px;
+		--sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+		--mono: ui-monospace, "SF Mono", Menlo, monospace;
+	}
+	* { box-sizing: border-box; }
+	html { -webkit-text-size-adjust: 100%; }
+	body {
+		margin: 0;
+		background: var(--bg);
+		color: var(--text);
+		font: 17px/1.6 var(--sans);
+		-webkit-font-smoothing: antialiased;
+	}
+	a { color: inherit; }
+	img, video { display: block; max-width: 100%; }
+	.wrap { width: min(1180px, 100% - 48px); margin: 0 auto; }
+
+	/* Top bar */
+	header.bar {
+		position: sticky; top: 0; z-index: 10;
+		background: rgba(12, 12, 16, 0.72);
+		backdrop-filter: saturate(160%) blur(16px);
+		-webkit-backdrop-filter: saturate(160%) blur(16px);
+		border-bottom: 1px solid var(--border);
+	}
+	header.bar .wrap { display: flex; align-items: center; justify-content: space-between; height: 56px; }
+	.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; text-decoration: none; letter-spacing: -0.01em; }
+	.brand svg { width: 26px; height: 26px; }
+	nav { display: flex; align-items: center; gap: 22px; font-size: 15px; }
+	nav a { color: var(--muted); text-decoration: none; }
+	nav a:hover { color: var(--text); }
+	nav .gh { display: inline-flex; align-items: center; gap: 7px; color: var(--text); }
+	nav .gh svg { width: 18px; height: 18px; }
+
+	/* Hero */
+	.hero { position: relative; padding: 88px 0 40px; text-align: center; overflow: hidden; }
+	.hero::before {
+		content: ""; position: absolute; inset: -20% -10% auto; height: 760px; z-index: -1;
+		background:
+			radial-gradient(closest-side at 50% 40%, rgba(106, 108, 230, 0.32), transparent),
+			radial-gradient(closest-side at 70% 60%, rgba(140, 90, 200, 0.14), transparent);
+	}
+	.logo { width: 92px; height: 92px; margin: 0 auto 26px; filter: drop-shadow(0 18px 40px rgba(70, 72, 200, 0.45)); }
+	h1 { margin: 0; font-size: clamp(48px, 8vw, 76px); line-height: 1.02; letter-spacing: -0.035em; font-weight: 700; }
+	.tagline { margin: 18px auto 0; max-width: 640px; font-size: clamp(19px, 2.3vw, 23px); line-height: 1.45; color: var(--muted); letter-spacing: -0.01em; }
+	.tagline strong { color: var(--text); font-weight: 600; }
+	.cta { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-top: 34px; }
+	.button {
+		display: inline-flex; align-items: center; gap: 10px;
+		padding: 13px 22px; border-radius: 12px;
+		font-size: 16px; font-weight: 600; text-decoration: none;
+		border: 1px solid var(--border-strong);
+		background: rgba(255, 255, 255, 0.04);
+		transition: background 0.15s, border-color 0.15s, transform 0.15s;
+	}
+	.button:hover { background: rgba(255, 255, 255, 0.08); transform: translateY(-1px); }
+	.button svg { width: 19px; height: 19px; }
+	.button.primary {
+		background: linear-gradient(180deg, #7577ee, #5d5fdc);
+		border-color: rgba(255, 255, 255, 0.18);
+		box-shadow: 0 10px 30px rgba(90, 92, 220, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+	}
+	.button.primary:hover { background: linear-gradient(180deg, #8083f2, #6668e2); }
+	.fine { margin-top: 14px; font-size: 14px; color: var(--faint); }
+
+	.screen {
+		margin: 64px auto 0;
+		border-radius: 16px;
+		border: 1px solid var(--border-strong);
+		overflow: hidden;
+		background: var(--panel);
+		box-shadow: 0 40px 120px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(0, 0, 0, 0.4);
+	}
+	.screen img, .screen video { width: 100%; height: auto; aspect-ratio: 1440 / 860; object-fit: cover; }
+	.screen img.hero-shot { aspect-ratio: 2000 / 1180; }
+
+	/* Features */
+	section { padding: 72px 0; }
+	.eyebrow { font: 600 13px/1 var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent-hi); margin: 0 0 14px; }
+	h2 { margin: 0; font-size: clamp(30px, 4vw, 42px); line-height: 1.12; letter-spacing: -0.025em; font-weight: 700; }
+	.lede { color: var(--muted); font-size: 18px; margin: 16px 0 0; }
+	.feature { display: grid; grid-template-columns: 5fr 7fr; gap: 56px; align-items: center; }
+	.feature + .feature { margin-top: 112px; }
+	.feature.flip { grid-template-columns: 7fr 5fr; }
+	.feature.flip .text { order: 2; }
+	.feature .screen { margin: 0; }
+	.feature p { color: var(--muted); margin: 16px 0 0; }
+	.feature p strong { color: var(--text); font-weight: 600; }
+	.keys { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 22px 0 0; padding: 0; list-style: none; font-size: 15px; color: var(--muted); }
+	.keys li { display: flex; align-items: center; gap: 8px; }
+	kbd {
+		display: inline-block; min-width: 24px; padding: 2px 7px;
+		font: 500 13px/1.5 var(--sans); text-align: center; color: var(--text);
+		background: rgba(255, 255, 255, 0.06);
+		border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 6px;
+	}
+
+	/* Idle */
+	.idle { padding: 22px; background: linear-gradient(180deg, rgba(106, 108, 230, 0.10), rgba(255, 255, 255, 0.015)); }
+	.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+	.stat { padding: 16px 16px 14px; border-radius: 10px; background: rgba(0, 0, 0, 0.28); border: 1px solid var(--border); }
+	.stat b { display: block; font-size: clamp(26px, 3.2vw, 36px); line-height: 1.05; letter-spacing: -0.03em; font-weight: 700; }
+	.stat b small { font-size: 0.55em; font-weight: 600; color: var(--muted); letter-spacing: 0; margin-left: 2px; }
+	.stat span { display: block; margin-top: 6px; font-size: 13.5px; line-height: 1.35; color: var(--muted); }
+	.term { margin-top: 12px; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); background: var(--surface); }
+	.term .title { padding: 6px 12px; font-size: 12px; font-weight: 500; color: var(--text); background: var(--panel); border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+	.term pre { margin: 0; padding: 12px 14px 14px; font: 12.5px/1.55 var(--mono); color: #d8d8de; white-space: pre-wrap; word-break: break-all; }
+	.term .p { color: #8fa8ff; } .term .c { color: #6e6f7a; } .term .g { color: #3dc27e; }
+
+	/* Shortcuts */
+	.shortcuts { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 1px; margin-top: 40px; background: var(--border); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+	.shortcuts div { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 15px 18px; background: var(--bg); font-size: 15px; color: var(--muted); }
+	.shortcuts div span:last-child { display: flex; gap: 4px; flex-shrink: 0; }
+
+	/* Cards */
+	.cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; margin-top: 40px; }
+	.card { padding: 26px; border: 1px solid var(--border); border-radius: var(--radius); background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), transparent); }
+	.card h3 { margin: 0 0 8px; font-size: 18px; letter-spacing: -0.01em; }
+	.card p { margin: 0; color: var(--muted); font-size: 15.5px; }
+	.card a { color: var(--accent-hi); text-decoration: none; }
+	.card a:hover { text-decoration: underline; }
+
+	/* Download */
+	.download { text-align: center; padding: 96px 0 104px; position: relative; overflow: hidden; }
+	.download::before {
+		content: ""; position: absolute; inset: 0; z-index: -1;
+		background: radial-gradient(closest-side at 50% 60%, rgba(106, 108, 230, 0.2), transparent);
+	}
+	.download .lede { max-width: 560px; margin-left: auto; margin-right: auto; }
+	.steps { max-width: 620px; margin: 40px auto 0; text-align: left; padding: 22px 26px; border: 1px solid var(--border); border-radius: var(--radius); background: rgba(255, 255, 255, 0.02); color: var(--muted); font-size: 15.5px; }
+	.steps h3 { margin: 0 0 10px; font-size: 15px; color: var(--text); }
+	.steps ol { margin: 0; padding-left: 20px; }
+	.steps li + li { margin-top: 6px; }
+	.steps code { font: 13.5px var(--mono); color: var(--text); background: rgba(255, 255, 255, 0.06); padding: 2px 6px; border-radius: 5px; }
+
+	footer { border-top: 1px solid var(--border); padding: 28px 0 40px; color: var(--faint); font-size: 14px; }
+	footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+	footer a { color: var(--muted); text-decoration: none; }
+	footer a:hover { color: var(--text); }
+
+	@media (max-width: 860px) {
+		.feature, .feature.flip { grid-template-columns: 1fr; gap: 28px; }
+		.feature.flip .text { order: 0; }
+		.feature + .feature { margin-top: 80px; }
+		.cards { grid-template-columns: 1fr; }
+		.stats { grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+		.idle { padding: 14px; }
+		nav a:not(.gh) { display: none; }
+		.hero { padding-top: 64px; }
+		section { padding: 56px 0; }
+	}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+	<defs>
+		<linearGradient id="icon-bg" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0" stop-color="#4647a9"/>
+			<stop offset="1" stop-color="#151533"/>
+		</linearGradient>
+		<linearGradient id="icon-pane" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0" stop-color="#ffffff"/>
+			<stop offset="1" stop-color="#dcdef5"/>
+		</linearGradient>
+		<clipPath id="icon-clip"><rect width="1024" height="1024" rx="230"/></clipPath>
+		<symbol id="icon" viewBox="0 0 1024 1024">
+			<g clip-path="url(#icon-clip)">
+				<rect width="1024" height="1024" fill="url(#icon-bg)"/>
+				<rect x="-60" y="262" width="300" height="500" rx="44" fill="#b3b5ff" opacity="0.55"/>
+				<rect x="784" y="262" width="300" height="500" rx="44" fill="#b3b5ff" opacity="0.55"/>
+				<rect x="282" y="212" width="460" height="600" rx="56" fill="url(#icon-pane)"/>
+				<path d="M344 354 L372 326 L458 412 L372 498 L344 470 L402 412 Z" fill="#5658d6"/>
+				<rect x="478" y="446" width="100" height="36" rx="10" fill="#5658d6"/>
+			</g>
+		</symbol>
+		<symbol id="github" viewBox="0 0 16 16">
+			<path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+		</symbol>
+		<symbol id="download" viewBox="0 0 24 24">
+			<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/>
+		</symbol>
+	</defs>
+</svg>
+
+<header class="bar">
+	<div class="wrap">
+		<a class="brand" href="#"><svg><use href="#icon"/></svg>Panes</a>
+		<nav>
+			<a href="#features">Features</a>
+			<a href="#shortcuts">Shortcuts</a>
+			<a href="#download">Download</a>
+			<a class="gh" href="https://github.com/StanislavNikolov/Panes"><svg><use href="#github"/></svg>GitHub</a>
+		</nav>
+	</div>
+</header>
+
+<main>
+	<div class="hero">
+		<div class="wrap">
+			<svg class="logo" role="img" aria-label="The Panes icon"><use href="#icon"/></svg>
+			<h1>Panes</h1>
+			<p class="tagline">A <strong>scrolling, tiling terminal</strong> for macOS. Open as many windows as you like: they sit side by side on a strip that scrolls, instead of getting squeezed into one screen.</p>
+			<div class="cta">
+				<a class="button primary" href="https://github.com/StanislavNikolov/Panes/releases/latest/download/Panes.dmg"><svg><use href="#download"/></svg>Download for macOS</a>
+				<a class="button" href="https://github.com/StanislavNikolov/Panes"><svg><use href="#github"/></svg>View on GitHub</a>
+			</div>
+			<p class="fine">macOS 14 or later · Apple Silicon · 3.5 MB</p>
+			<div class="screen">
+				<img class="hero-shot" src="media/hero.jpg" width="2400" height="1416" alt="Panes with a git log, a code editor with vim keys and two terminals side by side, the strip continuing off the left edge of the screen.">
+			</div>
+		</div>
+	</div>
+
+	<section id="features">
+		<div class="wrap">
+			<div class="feature">
+				<div class="text">
+					<p class="eyebrow">The strip</p>
+					<h2>Windows that never get squeezed</h2>
+					<p>Every window is a <strong>full 100 columns wide</strong>. A new one joins the end of the strip, and when they no longer fit on screen the strip scrolls sideways. Split a window to the right or downward, move the focus with the keyboard, and the view glides along to follow it.</p>
+					<ul class="keys">
+						<li><kbd>⌘</kbd><kbd>N</kbd> new window</li>
+						<li><kbd>⌘</kbd><kbd>D</kbd> split right</li>
+						<li><kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd> split down</li>
+						<li><kbd>⌘</kbd><kbd>H</kbd><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd> move the focus</li>
+					</ul>
+				</div>
+				<div class="screen"><video data-autoplay muted loop playsinline preload="none" poster="media/strip-poster.jpg" aria-label="Moving the focus scrolls the strip; a new window opens at the end, is split right and down, and closes again."><source src="media/strip.mp4" type="video/mp4"></video></div>
+			</div>
+
+			<div class="feature flip">
+				<div class="text">
+					<p class="eyebrow">Battery</p>
+					<h2>Zero CPU while you're not typing</h2>
+					<p>Panes does nothing until something happens: a key, the trackpad, a program printing. Then it draws what changed and goes back to sleep. <strong>Nothing polls</strong>, no timer ticks and no cursor blinks to wake it up, so a screen full of idle shells leaves your battery alone.</p>
+					<p>When you scroll or a window flies across the screen, it draws at your display's full refresh rate. The moment the motion stops, so does Panes.</p>
+				</div>
+				<div class="screen idle" role="img" aria-label="Measured with top: Panes with six windows open and idle uses 0.0% CPU, under 10 ms of CPU time in a minute, and wakes up once a minute.">
+					<div class="stats">
+						<div class="stat"><b>0.0<small>%</small></b><span>CPU with six windows open</span></div>
+						<div class="stat"><b>&lt;10<small>ms</small></b><span>of CPU time in a whole minute</span></div>
+						<div class="stat"><b>1</b><span>wakeup a minute</span></div>
+					</div>
+					<div class="term">
+						<div class="title">zsh</div>
+<pre><span class="p">~ ❯</span> top -l 2 -s 60 -pid $(pgrep -x Panes) -stats cpu,idlew,power
+<span class="c">…</span>
+%CPU IDLEW POWER
+<span class="g">0.0  1     0.0</span>
+<span class="p">~ ❯</span> </pre>
+					</div>
+				</div>
+			</div>
+
+			<div class="feature">
+				<div class="text">
+					<p class="eyebrow">Overview</p>
+					<h2>Every window at a glance</h2>
+					<p>Press <kbd>⌘</kbd><kbd>O</kbd> and every window zooms out into a grid, live, the way it is. Pick one with the arrow keys and press Enter, or click it, to fly back into it.</p>
+					<p>You can also drag a window by its title bar to move it next to another one, and drag the gap between two windows to resize them.</p>
+				</div>
+				<div class="screen"><video data-autoplay muted loop playsinline preload="none" poster="media/overview-video-poster.jpg" aria-label="The overview: five windows zoom out into a grid of cards, the arrow keys move between them, and Enter zooms back into one."><source src="media/overview.mp4" type="video/mp4"></video></div>
+			</div>
+
+			<div class="feature flip">
+				<div class="text">
+					<p class="eyebrow">Smooth</p>
+					<h2>Scrolling that feels like the Mac</h2>
+					<p>Terminals scroll by the pixel, not by the line, with the trackpad's momentum, and everything is drawn at your screen's refresh rate: <strong>120 Hz on ProMotion</strong>, or whatever your display does.</p>
+					<p>The terminal emulation is <strong>Ghostty's</strong>, so colors, Unicode and full-screen programs like vim and htop work as they should.</p>
+				</div>
+				<div class="screen"><video data-autoplay muted loop playsinline preload="none" poster="media/scroll-poster.jpg" aria-label="Scrolling up and down through source code in a terminal, smoothly, with momentum after the fingers lift."><source src="media/scroll.mp4" type="video/mp4"></video></div>
+			</div>
+
+			<div class="feature">
+				<div class="text">
+					<p class="eyebrow">Editor</p>
+					<h2>An editor with vim keys, built in</h2>
+					<p><kbd>⌘</kbd><kbd>P</kbd> finds any file under the folder you're in by a few of its letters, and opens it in an editor pane right next to your terminals.</p>
+					<p>The editor speaks vim: counts, operators and motions, text objects, visual mode, search, <code style="font-family:var(--mono);font-size:15px">.</code> to repeat, undo and redo, and <code style="font-family:var(--mono);font-size:15px">:w</code> to save.</p>
+				</div>
+				<div class="screen"><video data-autoplay muted loop playsinline preload="none" poster="media/finder-poster.jpg" aria-label="Pressing Cmd P, typing 'find' and opening finder.odin; then searching for 'fuzzy', selecting lines in visual mode, indenting them and undoing, and changing a word."><source src="media/finder.mp4" type="video/mp4"></video></div>
+			</div>
+		</div>
+	</section>
+
+	<section id="shortcuts">
+		<div class="wrap">
+			<p class="eyebrow">Shortcuts</p>
+			<h2>Your hands stay on the keyboard</h2>
+			<p class="lede">The mouse works too, and the buttons in the title bar do the same things.</p>
+			<div class="shortcuts">
+				<div><span>New window</span><span><kbd>⌘</kbd><kbd>N</kbd></span></div>
+				<div><span>Split right</span><span><kbd>⌘</kbd><kbd>D</kbd></span></div>
+				<div><span>Split down</span><span><kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd></span></div>
+				<div><span>Close window</span><span><kbd>⌘</kbd><kbd>W</kbd></span></div>
+				<div><span>Move the focus</span><span><kbd>⌘</kbd><kbd>H</kbd><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd></span></div>
+				<div><span>…or with the arrows</span><span><kbd>⌘</kbd><kbd>←</kbd><kbd>↓</kbd><kbd>↑</kbd><kbd>→</kbd></span></div>
+				<div><span>Overview</span><span><kbd>⌘</kbd><kbd>O</kbd></span></div>
+				<div><span>Find and open a file</span><span><kbd>⌘</kbd><kbd>P</kbd></span></div>
+				<div><span>New editor</span><span><kbd>⌘</kbd><kbd>E</kbd></span></div>
+				<div><span>Bigger / smaller text</span><span><kbd>⌘</kbd><kbd>+</kbd><kbd>−</kbd></span></div>
+				<div><span>Actual size</span><span><kbd>⌘</kbd><kbd>0</kbd></span></div>
+				<div><span>Copy / paste</span><span><kbd>⌘</kbd><kbd>C</kbd><kbd>V</kbd></span></div>
+			</div>
+		</div>
+	</section>
+
+	<section>
+		<div class="wrap">
+			<p class="eyebrow">Under the hood</p>
+			<h2>Small, native and quick</h2>
+			<div class="cards">
+				<div class="card">
+					<h3>Ghostty's terminal core</h3>
+					<p>Every terminal runs on <a href="https://ghostty.org">libghostty-vt</a>, the terminal emulation from Ghostty: escape sequences, colors, Unicode and the alternate screen, done right.</p>
+				</div>
+				<div class="card">
+					<h3>Its own UI toolkit</h3>
+					<p>Panes is written in <a href="https://odin-lang.org">Odin</a> on <a href="https://github.com/StanislavNikolov/Frost">Frost</a>, an immediate-mode UI drawn with the GPU. No Electron, no web view: the whole app is a 3.5 MB download.</p>
+				</div>
+			</div>
+		</div>
+	</section>
+
+	<section class="download" id="download">
+		<div class="wrap">
+			<svg class="logo" role="img" aria-label="The Panes icon"><use href="#icon"/></svg>
+			<h2>Get Panes</h2>
+			<p class="lede">For Macs with Apple Silicon, on macOS 14 Sonoma or later.</p>
+			<div class="cta">
+				<a class="button primary" href="https://github.com/StanislavNikolov/Panes/releases/latest/download/Panes.dmg"><svg><use href="#download"/></svg>Download Panes.dmg</a>
+				<a class="button" href="https://github.com/StanislavNikolov/Panes"><svg><use href="#github"/></svg>Source on GitHub</a>
+			</div>
+			<div class="steps">
+				<h3>Opening it the first time</h3>
+				<ol>
+					<li>Open <code>Panes.dmg</code> and drag Panes into Applications.</li>
+					<li>Panes isn't notarized by Apple yet, so the first time macOS will refuse to open it. Go to <strong>System Settings → Privacy &amp; Security</strong>, scroll down and click <strong>Open Anyway</strong>.</li>
+					<li>Or, in a terminal: <code>xattr -dr com.apple.quarantine /Applications/Panes.app</code></li>
+				</ol>
+			</div>
+		</div>
+	</section>
+</main>
+
+<footer>
+	<div class="wrap">
+		<span>Panes · made with Odin, Frost and libghostty</span>
+		<a href="https://github.com/StanislavNikolov/Panes">github.com/StanislavNikolov/Panes</a>
+	</div>
+</footer>
+
+<script>
+	// Videos load and play only while they are on screen, and not at all for
+	// people who asked for less motion: they get the controls instead.
+	const still = matchMedia("(prefers-reduced-motion: reduce)").matches
+	const videos = document.querySelectorAll("video[data-autoplay]")
+	if (still) {
+		videos.forEach(v => { v.removeAttribute("autoplay"); v.controls = true; v.preload = "metadata" })
+	} else if ("IntersectionObserver" in window) {
+		const seen = new IntersectionObserver(entries => {
+			for (const e of entries) {
+				if (e.isIntersecting) { e.target.preload = "auto"; e.target.play().catch(() => {}) }
+				else e.target.pause()
+			}
+		}, { threshold: 0.35 })
+		videos.forEach(v => seen.observe(v))
+	} else {
+		videos.forEach(v => { v.preload = "auto"; v.autoplay = true; v.play().catch(() => {}) })
+	}
+</script>
+</body>
+</html>
