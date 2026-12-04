@@ -6,12 +6,17 @@ A shell on a pty, and the libghostty terminal that reads what it writes.
 The pty is read by a dispatch source on the main queue: when the shell
 writes, its output is fed to the terminal on the main thread and a frame is
 asked for. Nothing polls, so an idle terminal costs nothing.
+
+The screen is drawn from a copy of its cells, and only the rows libghostty
+marks as changed are read again, so a frame costs nothing for a terminal that
+has not changed, and a few rows for one that has.
 */
 
 import "base:runtime"
 import "core:c"
 import "core:os"
 import "core:strings"
+import "core:unicode/utf8"
 import "core:path/filepath"
 import "core:sys/darwin"
 import cf "core:sys/darwin/CoreFoundation"
@@ -32,6 +37,38 @@ Term :: struct {
 	dark:   Maybe(bool), // the theme its colors were set for
 	scroll: f32,     // rows scrolled by the wheel and not yet applied
 	dead:   bool,    // the shell exited
+
+	// The copy of the screen it is drawn from.
+	stale:  bool,    // the terminal changed since the copy was made
+	cols:   int,
+	grid:   []Cell,  // rows of cols
+	lines:  []Line,  // what each row draws, made from its cells
+	colors: gt.Render_Colors,
+	cursor: gt.Render_Cursor,
+}
+
+Cell :: struct {
+	fg, bg: gt.Rgb, // inverse video already swapped
+	flags:  Cell_Flags,
+	n:      u8,     // bytes of text
+	text:   [14]u8, // its grapheme, UTF-8
+}
+Cell_Flags :: bit_set[enum u8 { Bg, Bold, Faint, Underline }; u8]
+
+// A row as draws: stretches of one background, and runs of text that look
+// the same. A run is ASCII drawn a cell per character, or one other
+// character in one cell (a box drawing shape, or a glyph).
+Line :: struct {
+	bgs:  [dynamic]Span,
+	runs: [dynamic]Span,
+	text: [dynamic]u8, // the runs' text, one after another
+}
+Span :: struct {
+	x, n:   u16,  // cells
+	at, len: u16, // its text in Line.text
+	color:  gt.Rgb,
+	flags:  Cell_Flags,
+	ascii:  bool,
 }
 
 encoder:   gt.Key_Encoder
@@ -44,7 +81,7 @@ term_open :: proc() -> ^Term {
 		posix.signal(.SIGCHLD, auto_cast posix.SIG_IGN) // exited shells are reaped by the system
 	}
 	t := new(Term)
-	t.size = {COLS, 40}
+	t.size, t.stale = {COLS, 40}, true
 	gt.terminal_new(nil, &t.vt, t.size.x, t.size.y)
 	gt.terminal_set(t.vt, .Userdata, t)
 	gt.terminal_set(t.vt, .Write_Pty, rawptr(write_pty))
@@ -95,6 +132,9 @@ term_free :: proc(t: ^Term) {
 	gt.render_state_row_iterator_free(t.rows)
 	gt.render_state_free(t.rs)
 	gt.terminal_free(t.vt)
+	delete(t.grid)
+	for &l in t.lines do line_free(&l)
+	delete(t.lines)
 	free(t)
 }
 
@@ -106,6 +146,7 @@ on_readable :: proc "c" (ctx: rawptr) {
 		n := posix.read(t.fd, &buf[0], len(buf))
 		if n > 0 {
 			gt.terminal_vt_write(t.vt, &buf[0], uint(n))
+			t.stale = true
 			continue
 		}
 		if n == 0 || posix.errno() != .EAGAIN { // the shell is gone
@@ -135,7 +176,7 @@ term_send :: proc "contextless" (t: ^Term, data: []u8) {
 term_fit :: proc(t: ^Term, w, h: f32) {
 	size := [2]u16{u16(max((w - 2 * PAD) / char_w + 0.01, 1)), u16(max((h - 2 * PAD) / line_h + 0.01, 1))}
 	if size == t.size do return
-	t.size = size
+	t.size, t.stale = size, true
 	s := ui.ctx.scale
 	gt.terminal_resize(t.vt, size.x, size.y, u32(char_w * s), u32(line_h * s))
 	ws := Winsize{size.y, size.x, u16(f32(size.x) * char_w * s), u16(f32(size.y) * line_h * s)}
@@ -164,6 +205,7 @@ term_scroll :: proc(t: ^Term, rows: f32) {
 	v := gt.Scroll_Viewport{tag = .Delta}
 	v.value.delta = -n
 	gt.terminal_scroll_viewport(t.vt, v)
+	t.stale = true
 }
 
 // ---------------------------------------------------------------------------
@@ -250,108 +292,158 @@ key_map :: proc(k: glass.Key) -> (gt.Key, bool) {
 // ---------------------------------------------------------------------------
 // Drawing
 
+// Brings the copy of the screen up to date, reading only the rows that changed.
+term_sync :: proc(t: ^Term) {
+	if d, ok := t.dark.?; !ok || d != ui.ctx.theme.dark do term_colors(t)
+	if !t.stale do return
+	t.stale = false
+	gt.render_state_update(t.rs, t.vt)
+	t.colors = {size = size_of(gt.Render_Colors)}
+	gt.render_state_get(t.rs, .Colors, &t.colors)
+	t.cursor = {size = size_of(gt.Render_Cursor)}
+	gt.render_state_get(t.rs, .Cursor, &t.cursor)
+	cols, rows: u16
+	gt.render_state_get(t.rs, .Cols, &cols)
+	gt.render_state_get(t.rs, .Rows, &rows)
+	if int(cols) != t.cols || int(cols) * int(rows) != len(t.grid) { // a new size, or new colors
+		delete(t.grid)
+		for &l in t.lines do line_free(&l)
+		delete(t.lines)
+		t.cols, t.grid, t.lines = int(cols), make([]Cell, int(cols) * int(rows)), make([]Line, int(rows))
+		full := gt.Dirty.Full
+		gt.render_state_set(t.rs, .Dirty, &full)
+	}
+	gt.render_state_get(t.rs, .Row_Iterator, &t.rows)
+	y: u16
+	for gt.render_state_row_iterator_next_dirty(t.rows, &y) {
+		if int(y) >= len(t.lines) do continue
+		gt.render_state_row_get(t.rows, .Cells, &t.cells)
+		row := t.grid[int(y) * t.cols:][:t.cols]
+		defer line_make(&t.lines[y], row)
+		for &c in row {
+			c = {}
+			if !gt.render_state_row_cells_next(t.cells) do continue
+			if gt.render_state_row_cells_get(t.cells, .Bg_Color, &c.bg) == .Success do c.flags += {.Bg}
+			if gt.render_state_row_cells_get(t.cells, .Fg_Color, &c.fg) != .Success do c.fg = t.colors.foreground
+			style: gt.Style
+			styled: bool
+			gt.render_state_row_cells_get(t.cells, .Has_Styling, &styled)
+			if styled do gt.render_state_row_cells_get(t.cells, .Style, &style)
+			if .Inverse in style.flags {
+				c.fg, c.bg = c.bg if .Bg in c.flags else t.colors.background, c.fg
+				c.flags += {.Bg}
+			}
+			if .Bold in style.flags do c.flags += {.Bold}
+			if .Faint in style.flags do c.flags += {.Faint}
+			if gt.underline(style) != 0 do c.flags += {.Underline}
+			if .Invisible in style.flags do continue
+			buf: [32]u8
+			text := gt.Buffer{ptr = &buf[0], cap = len(buf)}
+			gt.render_state_row_cells_get(t.cells, .Graphemes_Utf8, &text)
+			n := int(text.len)
+			if n > len(c.text) do _, n = utf8.decode_rune(buf[:n]) // too long a cluster: its first character
+			copy(c.text[:], buf[:n])
+			c.n = u8(n)
+		}
+	}
+	gt.render_state_clean(t.rs)
+}
+
+line_make :: proc(l: ^Line, row: []Cell) {
+	clear(&l.bgs); clear(&l.runs); clear(&l.text)
+	for x := 0; x < len(row); {
+		c := row[x]
+		e := x + 1
+		if .Bg in c.flags {
+			for e < len(row) && (.Bg in row[e].flags) && row[e].bg == c.bg do e += 1
+			append(&l.bgs, Span{x = u16(x), n = u16(e - x), color = c.bg})
+		}
+		x = e
+	}
+	LOOKS :: Cell_Flags{.Bold, .Faint, .Underline}
+	for x := 0; x < len(row); {
+		c := row[x]
+		run := Span{x = u16(x), n = 1, at = u16(len(l.text)), color = c.fg, flags = c.flags & LOOKS, ascii = c.n == 0 || c.text[0] < 0x80}
+		if run.ascii {
+			for x + int(run.n) < len(row) {
+				d := row[x + int(run.n)]
+				if !(d.n == 0 || d.text[0] < 0x80) || d.flags & LOOKS != run.flags || d.fg != run.color && (d.n > 0 && d.text[0] != ' ' || .Underline in d.flags) do break // a blank takes any color
+				run.n += 1
+			}
+			for i in 0..<int(run.n) {
+				d := &row[x + i]
+				append(&l.text, d.text[0] if d.n > 0 else ' ')
+			}
+			for len(l.text) > int(run.at) && l.text[len(l.text) - 1] == ' ' do pop(&l.text) // trailing blanks draw nothing
+		} else {
+			append(&l.text, ..c.text[:c.n])
+		}
+		run.len = u16(len(l.text)) - run.at
+		if run.len > 0 || .Underline in run.flags do append(&l.runs, run)
+		x += int(run.n)
+	}
+}
+
+line_free :: proc(l: ^Line) { delete(l.bgs); delete(l.runs); delete(l.text) }
+
 // Draws the screen into body, the bottom of a window with corners of radius,
 // scaled by z.
 term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
+	term_sync(t)
 	th := &ui.ctx.theme
-	if d, ok := t.dark.?; !ok || d != th.dark do term_colors(t)
-	gt.render_state_update(t.rs, t.vt)
-	colors := gt.Render_Colors{size = size_of(gt.Render_Colors)}
-	gt.render_state_get(t.rs, .Colors, &colors)
+	colors, cursor := &t.colors, &t.cursor
 	ui.draw_box(body, color(colors.background), {0, 0, radius, radius})
+	if t.cols == 0 do return
 
 	cw, lh := char_w * z, line_h * z
 	o := [2]f32{body.x + PAD * z, body.y + PAD * z}
 	regular := ui.Text_Style{size = MONO.size * z, font = .Mono, cell = cw}
 	bold := regular
 	bold.weight = .Bold
-
-	cursor := gt.Render_Cursor{size = size_of(gt.Render_Cursor)}
-	gt.render_state_get(t.rs, .Cursor, &cursor)
-	cur := [2]f32{-1, -1} // its cell: it is drawn there, over the cell's background
-	if cursor.visible && cursor.viewport_has_value do cur = {f32(cursor.viewport_x), f32(cursor.viewport_y)}
-	cc := color(colors.cursor) if colors.cursor_has_value else th.accent
-
-	// Text goes out in runs of single-width ASCII cells that look the same,
-	// so a row is a handful of draws rather than a hundred.
-	run: strings.Builder
-	strings.builder_init(&run, context.temp_allocator)
-	run_x: f32
-	run_color: ui.Color
-	run_style: ui.Text_Style
-	y: f32
-	flush :: proc(run: ^strings.Builder, x, y, lh: f32, st: ui.Text_Style, c: ui.Color) {
-		if strings.builder_len(run^) > 0 do ui.draw_text_in({x, y, 0, lh}, strings.trim_right_space(strings.to_string(run^)), st, c)
-		strings.builder_reset(run)
+	clip := ui.clip_rect()
+	for &l, y in t.lines {
+		ry := o.y + f32(y) * lh
+		if ry > clip.y + clip.h || ry + lh < clip.y do continue
+		// Backgrounds on the edge of the grid fill the padding next to them too.
+		for b in l.bgs {
+			r := ui.Rect{o.x + f32(b.x) * cw, ry, f32(b.n) * cw, lh}
+			corners: [4]f32
+			if b.x == 0 do r.x, r.w, corners[3] = body.x, r.w + r.x - body.x, radius
+			if y == 0 do r.y, r.h = body.y, r.h + ry - body.y
+			if int(b.x + b.n) == t.cols do r.w, corners[2] = body.x + body.w - r.x, radius
+			if y == len(t.lines) - 1 do r.h = body.y + body.h - r.y
+			else do corners[2], corners[3] = 0, 0
+			ui.draw_box(r, color(b.color), corners)
+		}
+		for r in l.runs {
+			cx := o.x + f32(r.x) * cw
+			fc := ui.alpha(color(r.color), 0.6) if .Faint in r.flags else color(r.color)
+			st := bold if .Bold in r.flags else regular
+			s := string(l.text[r.at:][:r.len])
+			if .Underline in r.flags do ui.draw_rect({cx, ry + lh - max(z, 1) - 1 * z, f32(r.n) * cw, max(z, 1)}, fc)
+			if r.ascii do ui.draw_text_in({cx, ry, 0, lh}, s, st, fc)
+			else if ch, _ := utf8.decode_rune_in_string(s); !draw_cell_shape(ch, {cx, ry, cw, lh}, fc) do ui.draw_text_in({cx, ry, 0, lh}, s, st, fc)
+		}
 	}
 
-	gt.render_state_get(t.rs, .Row_Iterator, &t.rows)
-	for gt.render_state_row_iterator_next(t.rows) {
-		gt.render_state_row_get(t.rows, .Cells, &t.cells)
-		ry := o.y + y * lh
-		x: f32
-		for gt.render_state_row_cells_next(t.cells) {
-			fg, bg: gt.Rgb
-			has_bg := gt.render_state_row_cells_get(t.cells, .Bg_Color, &bg) == .Success
-			if gt.render_state_row_cells_get(t.cells, .Fg_Color, &fg) != .Success do fg = colors.foreground
-			style: gt.Style
-			styled: bool
-			gt.render_state_row_cells_get(t.cells, .Has_Styling, &styled)
-			if styled do gt.render_state_row_cells_get(t.cells, .Style, &style)
-			if .Inverse in style.flags {
-				fg, bg = bg if has_bg else colors.background, fg
-				has_bg = true
-			}
-			buf: [32]u8
-			text := gt.Buffer{ptr = &buf[0], cap = len(buf)}
-			gt.render_state_row_cells_get(t.cells, .Graphemes_Utf8, &text)
-			s := string(buf[:text.len])
-			if .Invisible in style.flags do s = ""
-
-			cx := o.x + x * cw
-			if has_bg { // cells on the edge of the grid fill the padding next to them too
-				r := ui.Rect{cx, ry, cw, lh}
-				corners: [4]f32
-				if x == 0 do r.x, r.w, corners[3] = body.x, r.w + cx - body.x, radius
-				if y == 0 do r.y, r.h = body.y, r.h + ry - body.y
-				if x == f32(t.size.x) - 1 do r.w, corners[2] = body.x + body.w - r.x, radius
-				if y == f32(t.size.y) - 1 do r.h = body.y + body.h - r.y
-				else do corners[2], corners[3] = 0, 0
-				ui.draw_box(r, color(bg), corners)
-			}
-			fc := color(fg)
-			if x == cur.x && y == cur.y {
-				r := ui.Rect{cx, ry, cw, lh}
-				switch {
-				case !focused:                             ui.draw_box(r, {}, 0, 1, cc)
-				case cursor.visual_style == .Bar:          ui.draw_rect({r.x, r.y, max(2 * z, 1), r.h}, cc)
-				case cursor.visual_style == .Underline:    ui.draw_rect({r.x, r.y + r.h - max(2 * z, 1), r.w, max(2 * z, 1)}, cc)
-				case cursor.visual_style == .Block_Hollow: ui.draw_box(r, {}, 0, 1, cc)
-				case: // a block, with the character cut out of it
-					ui.draw_rect(r, cc)
-					fc = color(bg if has_bg else colors.background)
-				}
-			}
-			if .Faint in style.flags do fc = ui.alpha(fc, 0.6)
-			st := bold if .Bold in style.flags else regular
-			if gt.underline(style) != 0 do ui.draw_rect({cx, ry + lh - max(z, 1) - 1 * z, cw, max(z, 1)}, fc)
-
-			ascii := len(s) <= 1 && (len(s) == 0 || s[0] < 0x80)
-			if !ascii || fc != run_color || st != run_style {
-				flush(&run, run_x, ry, lh, run_style, run_color)
-				run_x, run_color, run_style = cx, fc, st
-			}
-			if ascii {
-				strings.write_byte(&run, s[0] if len(s) == 1 else ' ')
-			} else {
-				ui.draw_text_in({cx, ry, 0, lh}, s, st, fc)
-				run_x = cx + cw
-			}
-			x += 1
+	// The cursor, over its cell.
+	x, y := int(cursor.viewport_x), int(cursor.viewport_y)
+	if !cursor.visible || !cursor.viewport_has_value || y >= len(t.lines) || x >= t.cols do return
+	c := t.grid[y * t.cols + x]
+	r := ui.Rect{o.x + f32(x) * cw, o.y + f32(y) * lh, cw, lh}
+	cc := color(colors.cursor) if colors.cursor_has_value else th.accent
+	switch {
+	case !focused:                             ui.draw_box(r, {}, 0, 1, cc)
+	case cursor.visual_style == .Bar:          ui.draw_rect({r.x, r.y, max(2 * z, 1), r.h}, cc)
+	case cursor.visual_style == .Underline:    ui.draw_rect({r.x, r.y + r.h - max(2 * z, 1), r.w, max(2 * z, 1)}, cc)
+	case cursor.visual_style == .Block_Hollow: ui.draw_box(r, {}, 0, 1, cc)
+	case: // a block, with the character cut out of it
+		ui.draw_rect(r, cc)
+		s := string(c.text[:c.n])
+		fc := color(c.bg if .Bg in c.flags else colors.background)
+		if ch, _ := utf8.decode_rune_in_string(s); c.n > 0 && !draw_cell_shape(ch, r, fc) {
+			ui.draw_text_in({r.x, r.y, 0, lh}, s, bold if .Bold in c.flags else regular, fc)
 		}
-		flush(&run, run_x, ry, lh, run_style, run_color)
-		run_x = o.x
-		y += 1
 	}
 }
 
@@ -360,7 +452,8 @@ color :: proc(c: gt.Rgb) -> ui.Color { return {c.r, c.g, c.b, 255} }
 // The terminal's default colors follow the app's theme.
 term_colors :: proc(t: ^Term) {
 	th := &ui.ctx.theme
-	t.dark = th.dark
+	t.dark, t.stale = th.dark, true
+	t.cols = 0 // every cell's colors change: read them all again
 	rgb :: proc(c: ui.Color) -> gt.Rgb { return {c.r, c.g, c.b} }
 	fg, bg, cur := rgb(th.text), rgb(th.surface), rgb(th.accent)
 	gt.terminal_set(t.vt, .Color_Foreground, &fg)

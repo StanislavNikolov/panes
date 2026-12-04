@@ -129,6 +129,8 @@ Render_Data :: enum i32 {
 	Overscan, Overscan_Request, Image_Iterator, Image_Placements_Generation,
 }
 
+Render_Option :: enum i32 { Invalid, Dirty, Overscan }
+
 Row_Data :: enum i32 { Invalid, Dirty, Raw, Cells, Selection, Cells_Raw, Viewport_Y, Id }
 
 Cell_Data :: enum i32 {
@@ -215,10 +217,13 @@ foreign lib {
 	render_state_free   :: proc(s: Render_State) ---
 	render_state_update :: proc(s: Render_State, t: Terminal) -> Result ---
 	render_state_get    :: proc(s: Render_State, data: Render_Data, out: rawptr) -> Result ---
+	render_state_set    :: proc(s: Render_State, option: Render_Option, value: rawptr) -> Result ---
+	render_state_clean  :: proc(s: Render_State) -> Result --- // every row read: nothing is dirty
 
 	render_state_row_iterator_new  :: proc(allocator: ^Allocator, out: ^Row_Iterator) -> Result ---
 	render_state_row_iterator_free :: proc(it: Row_Iterator) ---
 	render_state_row_iterator_next :: proc(it: Row_Iterator) -> bool ---
+	render_state_row_iterator_next_dirty :: proc(it: Row_Iterator, y: ^u16) -> bool --- // only the rows that changed
 	render_state_row_get           :: proc(it: Row_Iterator, data: Row_Data, out: rawptr) -> Result ---
 
 	render_state_row_cells_new    :: proc(allocator: ^Allocator, out: ^Row_Cells) -> Result ---
