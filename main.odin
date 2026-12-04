@@ -58,6 +58,8 @@ max_cam:  f32
 follow:   bool    // scroll the focused window into view after the next layout
 swipe_at: f64     // when the strip was last scrolled by hand; it snaps once that stops
 swiping:  bool
+map_from: f32   // the pointer at the last minimap drag frame
+map_drag: bool  
 overview: bool
 ov:       Spring  // 0 tiled, 1 overview
 
@@ -107,7 +109,7 @@ frame :: proc() {
 		spring(&w.life, 300, 32)
 	}
 
-	page_dots()
+	minimap()
 	ui.push_clip(view)
 	for w in windows do draw_window(w)
 	ui.pop_clip()
@@ -372,21 +374,43 @@ top_bar :: proc() {
 	}
 }
 
-// One dot per column of the strip in the title bar, lit by how much of it is
-// on screen; the focused one in the accent color.
-page_dots :: proc() {
+// A small picture of the whole strip in the title bar: every window, the
+// focused one lit, and a frame around what is on screen. Clicking a window
+// focuses it; dragging moves the frame.
+minimap :: proc() {
 	t := &ui.ctx.theme
-	n := f32(len(root.children))
 	if max_cam == 0 do return
 	ui.ctx.opacity = 1 - clamp(ov.x, 0, 1)
 	defer ui.ctx.opacity = 1
-	x := (ui.ctx.size.x - (n - 1) * 14) / 2
-	for c, i in root.children {
-		r := c.target
-		shown := clamp((min(r.x + r.w, cam.x + view.w) - max(r.x, cam.x)) / r.w, 0, 1)
-		color := t.accent if c == top_level(focused) else ui.mix(t.text_faint, t.text, shown)
-		ui.draw_circle({x + f32(i) * 14, BAR_H / 2}, 3 + shown, color)
+	total := max_cam + view.w
+	s := min(28 / view.h, 420 / total)
+	m := ui.Rect{math.round((ui.ctx.size.x - total * s) / 2), math.round((BAR_H - view.h * s) / 2), total * s, view.h * s}
+	to_map :: proc(r: ui.Rect, m: ui.Rect, s: f32) -> ui.Rect { return {m.x + r.x * s, m.y + (r.y - view.y) * s, r.w * s, r.h * s} }
+
+	id := ui.make_id(#location())
+	res := ui.interact(id, ui.inset(m, -4))
+	if res.pressed do map_from, map_drag = ui.ctx.mouse.x, false
+	if res.down && abs(ui.ctx.mouse.x - map_from) > 3 do map_drag = true
+	if res.down && map_drag {
+		x := clamp(cam.x + (ui.ctx.mouse.x - map_from) / s, 0, max_cam)
+		cam = {x = x, to = x}
+		map_from = ui.ctx.mouse.x
+		swipe_at, swiping = ui.ctx.time, true
 	}
+	if res.clicked && !map_drag {
+		for w in windows do if !w.closing && ui.contains(ui.inset(to_map(w.target, m, s), -GAP * s / 2), ui.ctx.mouse) do focused, follow = w, true
+	}
+	if res.hovered || res.down do ui.set_cursor(.Grabbing if map_drag && res.down else .Pointing_Hand)
+
+	ui.draw_box(ui.inset(m, -3), ui.mix(t.bg, t.accent, 0.16), 5, 1, t.border)
+	for w in windows {
+		ui.ctx.opacity = (1 - clamp(ov.x, 0, 1)) * clamp(w.life.x, 0, 1)
+		r := ui.inset(to_map(rect(w.at), m, s), 1)
+		if w == focused do ui.draw_box(r, t.accent, 2)
+		else do ui.draw_box(r, t.surface, 2, 1, t.border_strong)
+	}
+	ui.ctx.opacity = 1 - clamp(ov.x, 0, 1)
+	ui.draw_box(ui.inset({m.x + cam.x * s, m.y, view.w * s, m.h}, -2), {}, 4, 1.5, t.text)
 }
 
 draw_window :: proc(w: ^Node) {
