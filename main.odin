@@ -1,11 +1,11 @@
 package panes
 
 /*
-A scrolling tiling window system.
+A scrolling tiling window system of live terminals.
 
-Windows are leaves of a split tree: a Row puts its children side by side, a
-Column stacks them. The root is a Row, and it is a carousel: every window is
-about 100 columns wide, and when they do not fit the strip scrolls sideways
+Each window runs a shell (term.odin). Windows are leaves of a split tree: a
+Row puts its children side by side, a Column stacks them. The root is a Row,
+and it is a carousel: every window is 100 columns wide, and when they do not fit the strip scrolls sideways
 instead of squeezing them. When they do fit, they stretch to fill the width.
 
 Every window rect is a spring, so splits, closes and scrolling all animate.
@@ -13,22 +13,18 @@ The overview pulls every window into a grid, springboard style: each window
 is drawn at a mix of where it lives and its grid cell, scaled with its content.
 */
 
-import "core:fmt"
 import "core:math"
 import "core:slice"
-import "core:strings"
 import ui "../058-frost/frost"
+import glass "../058-frost/glass/glass"
 
 COLS    :: 100
-GUTTER  :: 6 // columns for line numbers
 PAD     :: f32(12)
 TITLE_H :: f32(30)
 LINE_H  :: f32(18)
 GAP     :: f32(10)
 BAR_H   :: f32(44)
 MONO    :: ui.Text_Style{size = 12.5, font = .Mono}
-
-SOURCE :: #load("main.odin", string)
 
 Kind :: enum u8 { Window, Row, Column }
 
@@ -44,7 +40,7 @@ Node :: struct {
 	cell:     [4]Spring, // its place in the overview, on screen
 	life:     Spring,    // 0 -> 1 when it opens, back to 0 when it closes
 	closing:  bool,
-	scroll:   f32,
+	term:     ^Term,
 }
 
 Spring :: struct { x, v, to: f32 }
@@ -53,7 +49,6 @@ root:     ^Node
 focused:  ^Node
 windows:  [dynamic]^Node // every window drawn, the closing ones too
 next_num: int
-lines:    []string
 
 view:     ui.Rect // where the windows go
 char_w:   f32
@@ -71,7 +66,6 @@ main :: proc() {
 }
 
 init :: proc() {
-	lines = strings.split_lines(SOURCE)
 	root = new(Node)
 	root.kind = .Row
 	for _ in 0..<3 do open_window(top_level(focused), .Row)
@@ -81,7 +75,7 @@ init :: proc() {
 frame :: proc() {
 	t := &ui.ctx.theme
 	char_w = ui.measure_text("0", MONO)
-	win_w = math.round(char_w * (COLS + GUTTER) + 2 * PAD)
+	win_w = math.round(char_w * COLS + 2 * PAD)
 	view = {0, BAR_H, ui.ctx.size.x, ui.ctx.size.y - BAR_H}
 
 	ui.draw_box(view, ui.mix(t.bg, t.accent, 0.16), fill2 = ui.mix(t.bg, t.series[3], 0.08))
@@ -103,6 +97,7 @@ frame :: proc() {
 	#reverse for w, i in windows {
 		if w.closing && w.life.x == 0 {
 			ordered_remove(&windows, i)
+			term_free(w.term)
 			free(w)
 			continue
 		}
@@ -163,7 +158,7 @@ open_window :: proc(at: ^Node, kind: Kind) {
 	next_num += 1
 	w := new(Node)
 	w.kind, w.num = .Window, next_num
-	w.scroll = f32(next_num * 53 % len(lines)) * LINE_H
+	w.term = term_open()
 	w.life.to = 1
 	append(&windows, w)
 	if at == nil {
@@ -209,6 +204,7 @@ close_window :: proc(w: ^Node) {
 		delete(p.children)
 		free(p)
 	}
+	term_close(w.term)
 	w.closing, w.life.to = true, 0
 	if focused == w {
 		focused = nil
@@ -236,6 +232,7 @@ leaves :: proc(n: ^Node, out: ^[dynamic]^Node) {
 // Input
 
 keys :: proc() {
+	for w in windows do if !w.closing && w.term.dead do close_window(w) // its shell exited
 	if ui.shortcut(.O) || overview && (ui.key_pressed(.escape) || ui.key_pressed(.enter)) do toggle_overview()
 	if ui.shortcut(.N) do open_window(top_level(focused), .Row)
 	if focused != nil {
@@ -243,10 +240,19 @@ keys :: proc() {
 		if ui.shortcut(.D, {ui.PRIMARY, .Shift}) do open_window(focused, .Column)
 		if ui.shortcut(.W) do close_window(focused)
 	}
-	if ui.key_pressed(.arrow_left)  || ui.shortcut(.H, {.Alt}) do move_focus({-1, 0})
-	if ui.key_pressed(.arrow_right) || ui.shortcut(.L, {.Alt}) do move_focus({1, 0})
-	if ui.key_pressed(.arrow_up)    || ui.shortcut(.K, {.Alt}) do move_focus({0, -1})
-	if ui.key_pressed(.arrow_down)  || ui.shortcut(.J, {.Alt}) do move_focus({0, 1})
+	// Alt with hjkl or an arrow moves the focus; in the overview plain arrows do too.
+	if ui.shortcut(.H, {.Alt}) || ui.shortcut(.arrow_left, {.Alt})  || overview && ui.key_pressed(.arrow_left)  do move_focus({-1, 0})
+	if ui.shortcut(.L, {.Alt}) || ui.shortcut(.arrow_right, {.Alt}) || overview && ui.key_pressed(.arrow_right) do move_focus({1, 0})
+	if ui.shortcut(.K, {.Alt}) || ui.shortcut(.arrow_up, {.Alt})    || overview && ui.key_pressed(.arrow_up)    do move_focus({0, -1})
+	if ui.shortcut(.J, {.Alt}) || ui.shortcut(.arrow_down, {.Alt})  || overview && ui.key_pressed(.arrow_down)  do move_focus({0, 1})
+
+	// The rest of the typing goes to the focused terminal. Command shortcuts stay the app's.
+	if overview || focused == nil do return
+	if ui.shortcut(.V) do term_paste(focused.term, glass.clipboard_get(context.temp_allocator))
+	for &e in ui.ctx.keys {
+		if e.key != .none && .Super not_in e.modifiers && term_key(focused.term, e.key, e.modifiers, e.repeat) do ui.consume(&e)
+	}
+	term_text(focused.term, ui.ctx.text_input[:])
 }
 
 // Focuses the nearest window in direction d, preferring ones in line.
@@ -403,10 +409,8 @@ draw_window :: proc(w: ^Node) {
 		focused = w
 		toggle_overview()
 	}
-	if res.hovered && !overview && abs(ui.ctx.scroll_px.y) > abs(ui.ctx.scroll_px.x) {
-		content := PAD * 2 + f32(len(lines)) * LINE_H
-		w.scroll = clamp(w.scroll - ui.ctx.scroll_px.y, 0, max(content - (b.h - TITLE_H), 0))
-	}
+	if res.hovered && !overview && abs(ui.ctx.scroll_px.y) > abs(ui.ctx.scroll_px.x) do term_scroll(w.term, ui.ctx.scroll_px.y / LINE_H)
+	if !w.closing do term_fit(w.term, w.target.w, w.target.h - TITLE_H)
 
 	radius := 10 + 6 * clamp(ov.x, 0, 1)
 	ui.draw_elevation(d, radius, 2)
@@ -414,24 +418,15 @@ draw_window :: proc(w: ^Node) {
 	ui.push_clip(d)
 
 	th := TITLE_H * z
-	title := fmt.tprintf("main.odin — %d", w.num)
+	title := term_title(w.term)
 	ui.draw_box({d.x, d.y, d.w, th}, t.panel, {radius, radius, 0, 0})
 	ui.draw_rect({d.x, d.y + th, d.w, 1}, t.divider)
 	ui.draw_circle({d.x + 16 * z, d.y + th / 2}, 4 * z, t.series[w.num % len(t.series)])
 	ui.draw_text_in({d.x + 28 * z, d.y, d.w, th}, title, {size = 12 * z, weight = .Medium}, t.text if w == focused else t.text_muted)
 
-	body := ui.Rect{d.x, d.y + th, d.w, d.h - th}
+	body := ui.Rect{d.x, d.y + th + 1, d.w, d.h - th - 1}
 	ui.push_clip(body)
-	mono := ui.Text_Style{size = MONO.size * z, font = .Mono}
-	for i := int(max(w.scroll - PAD, 0) / LINE_H); i < len(lines); i += 1 {
-		y := body.y + (PAD + f32(i) * LINE_H - w.scroll) * z
-		if y > body.y + body.h do break
-		x := d.x + PAD * z
-		line := lines[i]
-		color := t.success if strings.has_prefix(strings.trim_left_space(line), "//") else t.text
-		ui.draw_text_in({x, y, (GUTTER - 2) * char_w * z, LINE_H * z}, fmt.tprint(i + 1), mono, t.text_faint, .End)
-		ui.draw_text_in({x + GUTTER * char_w * z, y, 0, LINE_H * z}, line, mono, color)
-	}
+	term_draw(w.term, body, z, radius, w == focused && !overview)
 	ui.pop_clip()
 	ui.pop_clip()
 
