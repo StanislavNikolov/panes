@@ -60,6 +60,7 @@ windows:  [dynamic]^Node // every window drawn, the closing ones too
 next_num: int
 
 view:     ui.Rect // where the windows go
+resized:  bool    // the window changed size since the last frame: no animating to fit it
 char_w:   f32     // a terminal cell, in whole pixels as Ghostty draws them
 line_h:   f32
 win_w:    f32
@@ -117,6 +118,7 @@ frame :: proc() {
 	char_w = math.round(ui.measure_text("0", mono) * s) / s
 	line_h = math.round(ui.font_line_height(mono) * s) / s
 	win_w = math.round(char_w * COLS + 2 * PAD)
+	resized = view.w != ui.ctx.size.x || view.h != ui.ctx.size.y - BAR_H
 	view = {0, BAR_H, ui.ctx.size.x, ui.ctx.size.y - BAR_H}
 
 	ui.draw_box(view, ui.mix(t.bg, t.accent, 0.16), fill2 = ui.mix(t.bg, t.series[3], 0.08))
@@ -132,6 +134,10 @@ frame :: proc() {
 	}
 	carousel()
 	place_cells()
+	if resized {
+		cam.to = clamp(cam.to, 0, max_cam)
+		cam = {x = cam.to, to = cam.to}
+	}
 
 	spring(&cam, 280, 34)
 	spring(&ov, 210, 23)
@@ -142,7 +148,7 @@ frame :: proc() {
 			free(w)
 			continue
 		}
-		if !w.closing && !(w == move.w && dragging()) do aim(&w.at, w.target, w.at[2].to == 0 || grip.on)
+		if !w.closing && !(w == move.w && dragging()) do aim(&w.at, w.target, w.at[2].to == 0 || grip.on || resized)
 		for &s in w.at do spring(&s, 320, 34)
 		for &s in w.cell do spring(&s, 260, 28)
 		spring(&w.life, 300, 32)
@@ -600,7 +606,7 @@ place_cells :: proc() {
 		p := o + {f32(i) - f32(i / int(cols)) * cols, f32(i / int(cols))} * (cell + {GX, LABEL + GY})
 		k := min(s, cell.x / w.target.w, cell.y / w.target.h)
 		size := [2]f32{w.target.w, w.target.h} * k
-		aim(&w.cell, {p.x + (cell.x - size.x) / 2, p.y + (cell.y - size.y) / 2, size.x, size.y}, !overview || w.at[2].to == 0)
+		aim(&w.cell, {p.x + (cell.x - size.x) / 2, p.y + (cell.y - size.y) / 2, size.x, size.y}, !overview || w.at[2].to == 0 || resized)
 	}
 }
 
