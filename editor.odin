@@ -1478,7 +1478,8 @@ editor_draw :: proc(e: ^Editor, body: ui.Rect, z, radius: f32, focused, pressed:
 	}
 	ui.draw_box(body, th.surface, {0, 0, radius, radius})
 	cw, lh := char_w * z, line_h * z
-	regular := ui.Text_Style{size = mono.size * z, font = .Mono, cell = cw}
+	regular := scaled({size = mono.size, font = .Mono}, z)
+	regular.cell = cw
 	gw := gutter_w(e) * z
 	status := ui.Rect{body.x, body.y + body.h - lh - PAD * z, body.w, lh + PAD * z}
 	text := ui.Rect{body.x + PAD * z + gw, body.y + PAD * z, body.w - 2 * PAD * z - gw, status.y - body.y - PAD * z}

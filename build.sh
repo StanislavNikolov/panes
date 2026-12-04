@@ -5,9 +5,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# The oldest macOS it runs on: libghostty-vt is built for 13. Odin would
-# otherwise build for the macOS it runs on, which only that one or newer runs.
-MACOS=13.0
+# The oldest macOS it runs on: glass's display link needs 14 (libghostty-vt
+# is built for 13). Odin would otherwise build for the macOS it runs on,
+# which only that one or newer runs.
+MACOS=14.0
 
 # Without the old binary, a build that fails can't pass for one that worked.
 build() { rm -f "$1"; odin build . -out:"$1" -o:speed -minimum-os-version:$MACOS 2>&1 | grep -v "duplicate libraries" || true; test -x "$1"; }

@@ -47,6 +47,7 @@ Node :: struct {
 	at:       [4]Spring, // x, y, w, h, following target
 	cell:     [4]Spring, // its place in the overview, on screen
 	life:     Spring,    // 0 -> 1 when it opens, back to 0 when it closes
+	last_z:   f32,       // how much its content was scaled the last frame
 	closing:  bool,
 	pane:     Pane,
 }
@@ -677,6 +678,8 @@ draw_window :: proc(w: ^Node) {
 	lift := ui.anim(id, 0, 1 if overview && (res.hovered || ui.ctx.hot == cid) else 0, 18)
 	d = scale_rect(d, (0.9 + 0.1 * w.life.x) * (1 + 0.04 * lift))
 	z := d.w / b.w // how much the content is scaled
+	zooming = z != w.last_z
+	w.last_z = z
 	ui.ctx.opacity = clamp(w.life.x, 0, 1)
 	defer ui.ctx.opacity = 1
 
@@ -695,14 +698,18 @@ draw_window :: proc(w: ^Node) {
 
 	radius := 10 + 6 * clamp(ov.x, 0, 1)
 	ui.draw_elevation(d, radius, 2)
-	ui.draw_box(d, t.surface, radius, 1, t.border)
+	// No box under the title bar and the pane: they cover all of it, and
+	// each layer over the whole window costs the GPU a lot on a big screen.
 	ui.push_clip(d)
 
 	th := TITLE_H * z
 	title := pane_title(w.pane)
 	ui.draw_box({d.x, d.y, d.w, th}, t.panel, {radius, radius, 0, 0})
+	// Under the divider, which is translucent, and the pixel after it: 1
+	// would be a hairline, one physical pixel. The pane covers the rest.
+	ui.draw_rect({d.x, d.y + th, d.w, 2}, t.surface)
 	ui.draw_rect({d.x, d.y + th, d.w, 1}, t.divider)
-	ui.draw_text_in({d.x + PAD * z, d.y, d.w, th}, title, {size = 12 * z, weight = .Medium}, t.text if w == focused else t.text_muted)
+	ui.draw_text_in({d.x + PAD * z, d.y, d.w, th}, title, scaled({size = 12, weight = .Medium}, z), t.text if w == focused else t.text_muted)
 
 	body := ui.Rect{d.x, d.y + th + 1, d.w, d.h - th - 1}
 	pressed := !overview && !w.closing && res.pressed && ui.contains(body, ui.ctx.mouse) // a press on the title bar moves the window instead
@@ -737,6 +744,20 @@ draw_window :: proc(w: ^Node) {
 // Springs and rects
 
 // Moves s towards s.to like a damped spring and keeps frames coming until it rests.
+// st, z times bigger. While z changes from frame to frame, the glyphs at
+// st's own size are scaled: at each frame's size they would all be
+// rasterized again, every frame, which takes longer than a frame has. Once
+// it stops, the text is drawn crisp at its size.
+zooming: bool // the window being drawn is changing size
+
+scaled :: proc(st: ui.Text_Style, z: f32) -> ui.Text_Style {
+	st := st
+	if z == 1 do return st
+	if zooming do st.zoom = z
+	else do st.size *= z
+	return st
+}
+
 spring :: proc(s: ^Spring, stiffness, damping: f32) {
 	if s.x == s.to && s.v == 0 do return
 	ui.request_redraw()

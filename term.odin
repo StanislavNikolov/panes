@@ -641,7 +641,8 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 	between := t.shift > 0
 	if between do ui.push_clip({body.x, body.y + PAD * z, body.w, f32(len(t.lines) - 1) * lh})
 	defer if between do ui.pop_clip()
-	regular := ui.Text_Style{size = mono.size * z, font = .Mono, cell = cw}
+	regular := scaled({size = mono.size, font = .Mono}, z)
+	regular.cell = cw
 	bold := regular
 	bold.weight = .Bold
 	clip := ui.clip_rect()
