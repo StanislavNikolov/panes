@@ -9,7 +9,8 @@ cd "$(dirname "$0")"
 # otherwise build for the macOS it runs on, which only that one or newer runs.
 MACOS=13.0
 
-build() { odin build . -out:"$1" -o:speed -minimum-os-version:$MACOS 2>&1 | grep -v "duplicate libraries" || true; test -x "$1"; }
+# Without the old binary, a build that fails can't pass for one that worked.
+build() { rm -f "$1"; odin build . -out:"$1" -o:speed -minimum-os-version:$MACOS 2>&1 | grep -v "duplicate libraries" || true; test -x "$1"; }
 
 case "${1:-}" in
 "")
