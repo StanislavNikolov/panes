@@ -268,17 +268,9 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 
 	cursor := gt.Render_Cursor{size = size_of(gt.Render_Cursor)}
 	gt.render_state_get(t.rs, .Cursor, &cursor)
-	if cursor.visible && cursor.viewport_has_value {
-		r := ui.Rect{o.x + f32(cursor.viewport_x) * cw, o.y + f32(cursor.viewport_y) * lh, cw, lh}
-		cc := color(colors.cursor) if colors.cursor_has_value else th.accent
-		switch {
-		case !focused:                                  ui.draw_box(r, {}, 0, 1, cc)
-		case cursor.visual_style == .Bar:               ui.draw_rect({r.x, r.y, max(2 * z, 1), r.h}, cc)
-		case cursor.visual_style == .Underline:         ui.draw_rect({r.x, r.y + r.h - max(2 * z, 1), r.w, max(2 * z, 1)}, cc)
-		case cursor.visual_style == .Block_Hollow:      ui.draw_box(r, {}, 0, 1, cc)
-		case:                                           ui.draw_rect(r, ui.alpha(cc, 0.7))
-		}
-	}
+	cur := [2]f32{-1, -1} // its cell: it is drawn there, over the cell's background
+	if cursor.visible && cursor.viewport_has_value do cur = {f32(cursor.viewport_x), f32(cursor.viewport_y)}
+	cc := color(colors.cursor) if colors.cursor_has_value else th.accent
 
 	// Text goes out in runs of single-width ASCII cells that look the same,
 	// so a row is a handful of draws rather than a hundred.
@@ -317,8 +309,29 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 			if .Invisible in style.flags do s = ""
 
 			cx := o.x + x * cw
-			if has_bg do ui.draw_rect({cx, ry, cw, lh}, color(bg))
+			if has_bg { // cells on the edge of the grid fill the padding next to them too
+				r := ui.Rect{cx, ry, cw, lh}
+				corners: [4]f32
+				if x == 0 do r.x, r.w, corners[3] = body.x, r.w + cx - body.x, radius
+				if y == 0 do r.y, r.h = body.y, r.h + ry - body.y
+				if x == f32(t.size.x) - 1 do r.w, corners[2] = body.x + body.w - r.x, radius
+				if y == f32(t.size.y) - 1 do r.h = body.y + body.h - r.y
+				else do corners[2], corners[3] = 0, 0
+				ui.draw_box(r, color(bg), corners)
+			}
 			fc := color(fg)
+			if x == cur.x && y == cur.y {
+				r := ui.Rect{cx, ry, cw, lh}
+				switch {
+				case !focused:                             ui.draw_box(r, {}, 0, 1, cc)
+				case cursor.visual_style == .Bar:          ui.draw_rect({r.x, r.y, max(2 * z, 1), r.h}, cc)
+				case cursor.visual_style == .Underline:    ui.draw_rect({r.x, r.y + r.h - max(2 * z, 1), r.w, max(2 * z, 1)}, cc)
+				case cursor.visual_style == .Block_Hollow: ui.draw_box(r, {}, 0, 1, cc)
+				case: // a block, with the character cut out of it
+					ui.draw_rect(r, cc)
+					fc = color(bg if has_bg else colors.background)
+				}
+			}
 			if .Faint in style.flags do fc = ui.alpha(fc, 0.6)
 			st := bold if .Bold in style.flags else regular
 			if gt.underline(style) != 0 do ui.draw_rect({cx, ry + lh - max(z, 1) - 1 * z, cw, max(z, 1)}, fc)

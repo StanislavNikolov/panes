@@ -8,6 +8,10 @@ Row puts its children side by side, a Column stacks them. The root is a Row,
 and it is a carousel: every window is 100 columns wide, and when they do not fit the strip scrolls sideways
 instead of squeezing them. When they do fit, they stretch to fill the width.
 
+Every node has a size: its width in a Row, as a multiple of 100 columns,
+or its share of the height in a Column. Dragging the gap after a window sets
+it. Dragging a window by its title bar moves it next to another one.
+
 Every window rect is a spring, so splits, closes and scrolling all animate.
 The overview pulls every window into a grid, springboard style: each window
 is drawn at a mix of where it lives and its grid cell, scaled with its content.
@@ -19,7 +23,7 @@ import ui "../058-frost/frost"
 import glass "../058-frost/glass/glass"
 
 COLS    :: 100
-PAD     :: f32(12)
+PAD     :: f32(6)
 TITLE_H :: f32(30)
 LINE_H  :: f32(18)
 GAP     :: f32(10)
@@ -33,6 +37,7 @@ Node :: struct {
 	parent:   ^Node,
 	children: [dynamic]^Node,
 	target:   ui.Rect, // where layout put it, in strip coordinates
+	size:     f32,     // see the top of the file
 
 	// windows
 	num:      int,
@@ -61,6 +66,10 @@ swiping:  bool
 map_from: f32   // the pointer at the last minimap drag frame
 map_drag: bool  
 overview: bool
+resizing: bool     // a gap is held: the windows follow it without springing
+moving:   ^Node    // the window held by its title bar
+grab:     [2]f32   // where it was grabbed, from its corner
+pressed:  [2]f32   // where the press began; moving starts past a few points
 ov:       Spring  // 0 tiled, 1 overview
 
 main :: proc() {
@@ -103,7 +112,9 @@ frame :: proc() {
 			free(w)
 			continue
 		}
-		if !w.closing do aim(&w.at, w.target, w.at[2].to == 0)
+		r := w.target
+		if w == moving && dragging() do r.x, r.y = ui.ctx.mouse.x - grab.x + cam.x, ui.ctx.mouse.y - grab.y
+		if !w.closing do aim(&w.at, r, w.at[2].to == 0 || resizing || w == moving && dragging())
 		for &s in w.at do spring(&s, 320, 34)
 		for &s in w.cell do spring(&s, 260, 28)
 		spring(&w.life, 300, 32)
@@ -111,7 +122,20 @@ frame :: proc() {
 
 	minimap()
 	ui.push_clip(view)
-	for w in windows do draw_window(w)
+	for w in windows do if w != moving do draw_window(w)
+	resizing = false
+	if !overview && ov.x == 0 do dividers(root)
+	if at, kind, after, zone, ok := drop_zone(); ok {
+		ui.draw_box(zone, ui.alpha(t.accent, 0.18), 12, 2, t.accent)
+		if !ui.ctx.mouse_down[0] {
+			detach(moving)
+			attach(moving, at, kind, after)
+			follow = true
+			ui.request_redraw() // this frame's layout is out of date, and nothing else is moving yet
+		}
+	}
+	if moving != nil do draw_window(moving)
+	if !ui.ctx.mouse_down[0] do moving = nil
 	ui.pop_clip()
 	if len(windows) == 0 {
 		ui.draw_text_in(view, "No windows. ⌘N opens one.", ui.text_style(.Body), t.text_muted, .Center)
@@ -125,7 +149,7 @@ natural_w :: proc(n: ^Node) -> f32 {
 	w: f32
 	switch n.kind {
 	case .Window: w = win_w
-	case .Row:    for c in n.children do w += natural_w(c) + GAP; w -= GAP
+	case .Row:    for c in n.children do w += natural_w(c) * c.size + GAP; w -= GAP
 	case .Column: for c in n.children do w = max(w, natural_w(c))
 	}
 	return w
@@ -140,22 +164,25 @@ layout :: proc(n: ^Node, r: ui.Rect) {
 		k := (r.w - gaps) / (natural_w(n) - gaps) // > 1 when there is room to spare
 		x := r.x
 		for c in n.children {
-			w := natural_w(c) * k
+			w := natural_w(c) * c.size * k
 			x0, x1 := math.round(x), math.round(x + w)
 			layout(c, {x0, r.y, x1 - x0, r.h})
 			x += w + GAP
 		}
 	case .Column:
-		h := (r.h - gaps) / f32(len(n.children))
-		for c, i in n.children {
-			y := r.y + f32(i) * (h + GAP)
+		total: f32
+		for c in n.children do total += c.size
+		y := r.y
+		for c in n.children {
+			h := (r.h - gaps) * c.size / total
 			y0, y1 := math.round(y), math.round(y + h)
 			layout(c, {r.x, y0, r.w, y1 - y0})
+			y += h + GAP
 		}
 	}
 }
 
-// Opens a window next to `at`: to its right in a Row, below it in a Column.
+// Opens a window to the right of `at` in a Row, below it in a Column.
 open_window :: proc(at: ^Node, kind: Kind) {
 	next_num += 1
 	w := new(Node)
@@ -163,49 +190,13 @@ open_window :: proc(at: ^Node, kind: Kind) {
 	w.term = term_open()
 	w.life.to = 1
 	append(&windows, w)
-	if at == nil {
-		append(&root.children, w)
-		w.parent = root
-	} else {
-		p := at.parent
-		i, _ := slice.linear_search(p.children[:], at)
-		if p.kind != kind { // put `at` in a new container of the right kind
-			c := new(Node)
-			c.kind, c.parent = kind, p
-			p.children[i] = c
-			append(&c.children, at)
-			at.parent = c
-			p, i = c, 0
-		}
-		inject_at(&p.children, i + 1, w)
-		w.parent = p
-	}
+	attach(w, at, kind, true)
 	focused, follow = w, true
 }
 
 close_window :: proc(w: ^Node) {
-	p := w.parent
-	i, _ := slice.linear_search(p.children[:], w)
-	ordered_remove(&p.children, i)
-	if p != root && len(p.children) == 1 { // a container of one is just that one
-		only := p.children[0]
-		g := p.parent
-		j, _ := slice.linear_search(g.children[:], p)
-		if only.kind == g.kind {
-			ordered_remove(&g.children, j)
-			for c, k in only.children {
-				inject_at(&g.children, j + k, c)
-				c.parent = g
-			}
-			delete(only.children)
-			free(only)
-		} else {
-			g.children[j] = only
-			only.parent = g
-		}
-		delete(p.children)
-		free(p)
-	}
+	if moving == w do moving = nil
+	detach(w)
 	term_close(w.term)
 	w.closing, w.life.to = true, 0
 	if focused == w {
@@ -216,6 +207,62 @@ close_window :: proc(w: ^Node) {
 			if d := dist(key_rect(o), key_rect(w)); d < best do focused, best = o, d
 		}
 		follow = true
+	}
+}
+
+// Puts w next to `at` (at the end of the strip without one): beside it in a
+// Row, above or below it in a Column.
+attach :: proc(w, at: ^Node, kind: Kind, after: bool) {
+	w.size = 1
+	if at == nil {
+		append(&root.children, w)
+		w.parent = root
+		return
+	}
+	p := at.parent
+	i, _ := slice.linear_search(p.children[:], at)
+	if p.kind != kind { // put `at` in a new container of the right kind
+		c := new(Node)
+		c.kind, c.parent, c.size, at.size = kind, p, at.size, 1
+		p.children[i] = c
+		append(&c.children, at)
+		at.parent = c
+		p, i = c, 0
+	}
+	inject_at(&p.children, i + int(after), w)
+	w.parent = p
+}
+
+// Takes w out of the tree.
+detach :: proc(w: ^Node) {
+	p := w.parent
+	i, _ := slice.linear_search(p.children[:], w)
+	ordered_remove(&p.children, i)
+	if p != root && len(p.children) == 1 { // a container of one is just that one
+		only := p.children[0]
+		g := p.parent
+		j, _ := slice.linear_search(g.children[:], p)
+		if only.kind == g.kind {
+			ordered_remove(&g.children, j)
+			k := p.size // so the children keep their widths, or together p's share of the height
+			if g.kind == .Column {
+				t: f32
+				for c in only.children do t += c.size
+				k /= t
+			}
+			for c, n in only.children {
+				inject_at(&g.children, j + n, c)
+				c.parent = g
+				c.size *= k
+			}
+			delete(only.children)
+			free(only)
+		} else {
+			g.children[j] = only
+			only.parent, only.size = g, p.size
+		}
+		delete(p.children)
+		free(p)
 	}
 }
 
@@ -291,6 +338,16 @@ reveal :: proc(w: ^Node) {
 // Sideways scrolling moves the strip with the fingers, past the ends with
 // resistance. When it stops, the strip settles on the nearest window edge.
 carousel :: proc() {
+	if dragging() { // a window held near an edge scrolls the strip
+		m := ui.ctx.mouse.x
+		push := clamp((m - view.x - 80) / 80, -1, 0) + clamp((m - view.x - view.w + 80) / 80, 0, 1)
+		if push != 0 && (cam.x > 0 || push > 0) && (cam.x < max_cam || push < 0) {
+			x := clamp(cam.x + push * 1200 * ui.ctx.dt, 0, max_cam)
+			cam = {x = x, to = x}
+			swipe_at, swiping = ui.ctx.time, true
+			ui.request_redraw()
+		}
+	}
 	d := ui.ctx.scroll_px
 	if !overview && abs(d.x) > abs(d.y) && ui.contains(view, ui.ctx.mouse) {
 		dx := -d.x
@@ -320,6 +377,64 @@ carousel :: proc() {
 	if focused != nil && shown(focused.target) < focused.target.w - 1 {
 		for w in windows do if !w.closing && shown(w.target) > shown(focused.target) do focused = w
 	}
+}
+
+// The gaps after windows are handles. In a Row the one after a window sets its
+// width and the strip makes room; in a Column the one between two windows
+// moves the space between them.
+dividers :: proc(n: ^Node) {
+	for c in n.children do dividers(c)
+	for a, i in n.children {
+		row := n.kind == .Row
+		if !row && i == len(n.children) - 1 do break
+		r := a.target
+		r.x -= cam.x
+		r = {r.x + r.w - 2, r.y, GAP + 4, r.h} if row else {r.x, r.y + r.h - 2, r.w, GAP + 4}
+		res := ui.interact(ui.make_id(#location(), u64(uintptr(a))), r)
+		if res.hovered || res.down do ui.set_cursor(.Resize_Horizontal if row else .Resize_Vertical)
+		if !res.down do continue
+		resizing = true
+		if row {
+			min_w := 20 * char_w + 2 * PAD
+			want := max(ui.ctx.mouse.x + cam.x - GAP / 2 - a.target.x, min_w)
+			if abs(want - a.target.w) < 1 do continue
+			a.size = max(a.size * want / a.target.w, min_w / natural_w(a))
+		} else {
+			b := n.children[i + 1]
+			both, shares := a.target.h + b.target.h, a.size + b.size
+			h := clamp(ui.ctx.mouse.y - GAP / 2 - a.target.y, TITLE_H + 3 * LINE_H, both - TITLE_H - 3 * LINE_H)
+			if abs(h - a.target.h) < 1 do continue
+			a.size, b.size = shares * h / both, shares * (both - h) / both
+		}
+		ui.ctx.relayout = true // lay out again before drawing, so the gap stays under the pointer
+	}
+}
+
+// The held window has left its spot once the pointer moved a few points.
+dragging :: proc() -> bool {
+	d := ui.ctx.mouse - pressed
+	return moving != nil && d.x * d.x + d.y * d.y > 16
+}
+
+// Where the held window would land: beside the window under the pointer, on
+// the side of the edge the pointer is nearest.
+drop_zone :: proc() -> (at: ^Node, kind: Kind, after: bool, zone: ui.Rect, ok: bool) {
+	if !dragging() do return
+	for w in windows {
+		r := w.target
+		r.x -= cam.x
+		if w.closing || w == moving || !ui.contains(r, ui.ctx.mouse) do continue
+		u := (ui.ctx.mouse - {r.x, r.y}) / {r.w, r.h}
+		edge := slice.min_index([]f32{u.x, 1 - u.x, u.y, 1 - u.y})
+		kind, after = Kind.Row if edge < 2 else .Column, edge % 2 == 1
+		zone = r
+		if kind == .Row do zone.w /= 2
+		else do zone.h /= 2
+		if after && kind == .Row do zone.x += zone.w
+		if after && kind == .Column do zone.y += zone.h
+		return w, kind, after, zone, true
+	}
+	return
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +544,12 @@ draw_window :: proc(w: ^Node) {
 	defer ui.ctx.opacity = 1
 
 	if overview && res.hovered do ui.set_cursor(.Pointing_Hand)
-	if res.pressed && !overview do focused, follow = w, true
+	if res.pressed && !overview {
+		focused = w
+		if ui.ctx.mouse.y < d.y + TITLE_H do moving, grab, pressed = w, ui.ctx.mouse - {d.x, d.y}, ui.ctx.mouse
+	}
+	if res.clicked && !overview && !dragging() do follow = true
+	if w == moving && dragging() do ui.set_cursor(.Grabbing)
 	if res.clicked && overview {
 		focused = w
 		toggle_overview()
