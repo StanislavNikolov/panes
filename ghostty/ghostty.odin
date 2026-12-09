@@ -48,6 +48,8 @@ Row_Iterator :: distinct rawptr
 Row_Cells    :: distinct rawptr
 Key_Event    :: distinct rawptr
 Key_Encoder  :: distinct rawptr
+Mouse_Event   :: distinct rawptr
+Mouse_Encoder :: distinct rawptr
 
 Cursor_Style :: enum i32 { Bar, Block, Underline, Block_Hollow }
 
@@ -248,6 +250,20 @@ Key_Encoder_Option :: enum i32 {
 	Backarrow_Key_Mode,
 }
 
+Mouse_Action :: enum i32 { Press, Release, Motion }
+Mouse_Button :: enum i32 { Unknown, Left, Right, Middle, Four, Five, Six, Seven, Eight, Nine, Ten, Eleven } // Four, Five: the wheel up, down
+Mouse_Position :: struct { x, y: f32 } // pixels from the surface's top left corner, padding included
+
+Mouse_Encoder_Option :: enum i32 { Invalid, Event, Format, Size, Any_Button_Pressed, Track_Last_Cell }
+
+// All in pixels.
+Mouse_Encoder_Size :: struct {
+	size: uint,
+	screen_width, screen_height: u32,
+	cell_width, cell_height: u32,
+	padding_top, padding_bottom, padding_right, padding_left: u32,
+}
+
 // ---------------------------------------------------------------------------
 
 @(default_calling_convention = "c", link_prefix = "ghostty_")
@@ -313,6 +329,17 @@ foreign lib {
 	key_encoder_set               :: proc(enc: Key_Encoder, option: Key_Encoder_Option, value: rawptr) -> Result ---
 	key_encoder_set_from_terminal :: proc(enc: Key_Encoder, t: Terminal) -> Result ---
 	key_encoder_encode            :: proc(enc: Key_Encoder, e: Key_Event, buf: [^]u8, buf_len: uint, out_written: ^uint) -> Result ---
+
+	// A mouse event as the program asked for it (tracking mode and format, set from the terminal).
+	mouse_event_new                 :: proc(allocator: ^Allocator, out: ^Mouse_Event) -> Result ---
+	mouse_event_set_action          :: proc(e: Mouse_Event, action: Mouse_Action) -> Result ---
+	mouse_event_set_button          :: proc(e: Mouse_Event, button: Mouse_Button) -> Result ---
+	mouse_event_set_mods            :: proc(e: Mouse_Event, mods: Mods) -> Result ---
+	mouse_event_set_position        :: proc(e: Mouse_Event, pos: Mouse_Position) -> Result ---
+	mouse_encoder_new               :: proc(allocator: ^Allocator, out: ^Mouse_Encoder) -> Result ---
+	mouse_encoder_set               :: proc(enc: Mouse_Encoder, option: Mouse_Encoder_Option, value: rawptr) -> Result ---
+	mouse_encoder_set_from_terminal :: proc(enc: Mouse_Encoder, t: Terminal) -> Result ---
+	mouse_encoder_encode            :: proc(enc: Mouse_Encoder, e: Mouse_Event, buf: [^]u8, buf_len: uint, out_written: ^uint) -> Result ---
 
 	// Makes pasted text safe to send (and brackets it if asked); data is changed in place.
 	paste_encode  :: proc(data: [^]u8, data_len: uint, bracketed: bool, buf: [^]u8, buf_len: uint, out_written: ^uint) -> Result ---

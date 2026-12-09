@@ -41,6 +41,8 @@ Term :: struct {
 	size:   [2]u16,  // columns, rows
 	dark:   Maybe(bool), // the theme its colors were set for
 	scroll: f32,     // rows scrolled by the wheel and not yet sent (the alternate screen)
+	body:   ui.Rect, // where it was last drawn, scaled by z
+	z:      f32,
 	shift:  f32,     // 0 to 1: how far up the screen is drawn, in rows, when scrolled between rows
 	scrolled_at: f64, // when the wheel last moved it
 	below:  gt.Render_State, // the screen a row further down, for the row under the viewport
@@ -89,6 +91,8 @@ Span :: struct {
 
 encoder:   gt.Key_Encoder
 key_event: gt.Key_Event
+mouse_encoder: gt.Mouse_Encoder
+mouse_event:   gt.Mouse_Event
 gesture_events: [gt.Gesture_Event_Type]gt.Selection_Gesture_Event
 
 // Starts a shell in dir, or in the home folder without one (or if dir is gone).
@@ -96,6 +100,8 @@ term_open :: proc(dir := "") -> ^Term {
 	if encoder == nil {
 		gt.key_encoder_new(nil, &encoder)
 		gt.key_event_new(nil, &key_event)
+		gt.mouse_encoder_new(nil, &mouse_encoder)
+		gt.mouse_event_new(nil, &mouse_event)
 		posix.signal(.SIGCHLD, auto_cast posix.SIG_IGN) // exited shells are reaped by the system
 		for &e, type in gesture_events do gt.selection_gesture_event_new(nil, &e, type)
 		interval := u64(500_000_000) // a second click within it selects a word, a third a line
@@ -236,20 +242,56 @@ term_title :: proc(t: ^Term) -> string {
 	return filepath.base(os.get_env("SHELL", context.temp_allocator))
 }
 
-// Scrolls by rows (positive: back into the scrollback). Full-screen programs
-// such as less and vim have no scrollback, so they get arrow keys instead.
+// Scrolls by rows (positive: back into the scrollback), as Ghostty does. A
+// program that asked for the mouse (Claude Code, say) gets the wheel itself,
+// a press of button 4 or 5 a row. Other full-screen programs, such as less
+// and vim, have no scrollback, so they get arrow keys.
 term_scroll :: proc(t: ^Term, rows: f32) {
 	screen: gt.Screen
 	gt.terminal_get(t.vt, .Active_Screen, &screen)
-	if screen == .Alternate {
+	tracking: bool
+	gt.terminal_get(t.vt, .Mouse_Tracking, &tracking)
+	arrows := gt.Mode_Config{mode = gt.mode(1007)} // alternate scroll: on unless the program turned it off
+	gt.terminal_get(t.vt, .Mode, &arrows)
+	if tracking || screen == .Alternate {
 		t.scroll += rows
 		n := int(t.scroll)
 		t.scroll -= f32(n)
-		for _ in 0..<abs(n) do term_key(t, .arrow_up if n > 0 else .arrow_down, {}, false)
+		if tracking {
+			for _ in 0..<abs(n) do term_wheel(t, .Four if n > 0 else .Five)
+		} else if arrows.value {
+			for _ in 0..<abs(n) do term_key(t, .arrow_up if n > 0 else .arrow_down, {}, false)
+		}
 		return
 	}
 	scroll_to(t, scrolled_back(t) + rows)
 	t.scrolled_at = ui.ctx.time
+}
+
+// Sends a turn of the wheel, at the pointer, to the program.
+term_wheel :: proc(t: ^Term, button: gt.Mouse_Button) {
+	s := ui.ctx.scale
+	p := (ui.ctx.mouse - {t.body.x, t.body.y}) / t.z * s // pixels from the surface's corner
+	size := gt.Mouse_Encoder_Size{
+		size          = size_of(gt.Mouse_Encoder_Size),
+		screen_width  = u32(t.body.w / t.z * s),
+		screen_height = u32(t.body.h / t.z * s),
+		cell_width    = u32(math.round(char_w * s)),
+		cell_height   = u32(math.round(line_h * s)),
+		padding_top   = u32(math.round(PAD * s)),
+		padding_left  = u32(math.round(PAD * s)),
+	}
+	size.padding_right = size.screen_width - min(size.screen_width, size.padding_left + u32(t.size.x) * size.cell_width)
+	size.padding_bottom = size.screen_height - min(size.screen_height, size.padding_top + u32(t.size.y) * size.cell_height)
+	gt.mouse_encoder_set_from_terminal(mouse_encoder, t.vt)
+	gt.mouse_encoder_set(mouse_encoder, .Size, &size)
+	gt.mouse_event_set_action(mouse_event, .Press)
+	gt.mouse_event_set_button(mouse_event, button)
+	gt.mouse_event_set_mods(mouse_event, {})
+	gt.mouse_event_set_position(mouse_event, {p.x, p.y})
+	buf: [64]u8
+	n: uint
+	if gt.mouse_encoder_encode(mouse_encoder, mouse_event, &buf[0], len(buf), &n) == .Success do term_send(t, buf[:n])
 }
 
 // How far the screen is scrolled back, in rows.
@@ -357,6 +399,7 @@ term_paste :: proc(t: ^Term, data: []u8) {
 // the screen scrolls it. body is where the screen is drawn, scaled by z;
 // pressed: the button went down on it this frame.
 term_mouse :: proc(t: ^Term, body: ui.Rect, z: f32, pressed: bool) {
+	t.body, t.z = body, z // for the wheel
 	if !pressed && !t.selecting do return
 	s := ui.ctx.scale
 	p := (ui.ctx.mouse - {body.x, body.y}) / z // points from the surface's corner
