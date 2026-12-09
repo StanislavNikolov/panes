@@ -48,6 +48,7 @@ Term :: struct {
 	below:  gt.Render_State, // the screen a row further down, for the row under the viewport
 	dead:   bool,    // the shell exited
 	held:   f64,     // when the program began holding the screen (mode 2026), 0 if it is not
+	resized: f64,    // when its size changed and the program has not answered since, 0 if it has
 
 	// Selecting with the mouse
 	gesture:   gt.Selection_Gesture,
@@ -188,7 +189,7 @@ on_readable :: proc "c" (ctx: rawptr) {
 		n := posix.read(t.fd, &buf[0], len(buf))
 		if n > 0 {
 			gt.terminal_vt_write(t.vt, &buf[0], uint(n))
-			t.stale = true
+			t.stale, t.resized = true, 0
 			continue
 		}
 		if n == 0 || posix.errno() != .EAGAIN { // the shell is gone
@@ -219,6 +220,7 @@ term_fit :: proc(t: ^Term, w, h: f32) {
 	size := [2]u16{u16(max((w - 2 * PAD) / char_w + 0.01, 1)), u16(max((h - 2 * PAD) / line_h + 0.01, 1))}
 	if size == t.size do return
 	t.size, t.stale = size, true
+	if t.resized == 0 do t.resized = ui.ctx.time
 	s := ui.ctx.scale
 	gt.terminal_resize(t.vt, size.x, size.y, u32(char_w * s), u32(line_h * s))
 	ws := Winsize{size.y, size.x, u16(f32(size.x) * char_w * s), u16(f32(size.y) * line_h * s)}
@@ -539,6 +541,17 @@ key_map :: proc(k: glass.Key) -> (gt.Key, bool) {
 term_sync :: proc(t: ^Term) {
 	if d, ok := t.dark.?; !ok || d != ui.ctx.theme.dark do term_colors(t)
 	if !t.stale do return
+	// Resized, the screen shows what the program drew last until it answers
+	// with one of the new size (Claude Code does in about 10 ms), for 0.1 s at
+	// most. The screen as resized here is not what it means to show: in full
+	// screen, the rows it keeps at the bottom are gone, or no longer there.
+	if t.resized != 0 {
+		if wait := t.resized + 0.1 - ui.ctx.time; wait > 0 {
+			ui.wake_after(wait) // on_readable asks for a frame when it answers
+			return
+		}
+		t.resized = 0
+	}
 	// A program redrawing inside a synchronized update (mode 2026) is shown
 	// when the update ends, not half done; but for a second at most, as in Ghostty.
 	sync := gt.Mode_Config{mode = gt.mode(2026)}
@@ -678,6 +691,12 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 	cw, lh := char_w * z, line_h * z
 	sel_color := ui.alpha(th.accent, 0.35) // under the text, so it keeps its colors
 	o := [2]f32{body.x + PAD * z, body.y + (PAD - t.shift * line_h) * z}
+	// A screen of the old size, while the program has not answered a resize:
+	// against the bottom if the cursor is in its lower half, as Claude Code's
+	// prompt is, so that stays put.
+	if old := len(t.lines) - 1; old != int(t.size.y) && int(cursor.viewport_y) >= old / 2 {
+		o.y += f32(int(t.size.y) - old) * lh
+	}
 	lines := t.lines[:len(t.lines) - (0 if t.shift > 0 else 1)] // the row under the viewport only when it shows
 	// Between rows, the rows slide under the edges of the grid, not into the
 	// padding around it: there a row would show before it is drawn.
