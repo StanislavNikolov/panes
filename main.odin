@@ -102,12 +102,14 @@ move: struct {
 }
 
 main :: proc() {
+	parse_args()
 	ui.run("Panes", frame, 1440, 900, init, unified_titlebar = true, titlebar_height = BAR_H)
 }
 
 init :: proc() {
 	root = new(Node)
 	root.kind = .Row
+	dock_init()
 	for _ in 0..<3 do open_window(top_level(focused), .Row)
 	focused = root.children[0]
 }
@@ -214,7 +216,7 @@ layout :: proc(n: ^Node, r: ui.Rect) {
 // Opens a window to the right of `at` in a Row, below it in a Column, with
 // a shell or (edit) an editor. Either starts in the focused window's folder.
 open_window :: proc(at: ^Node, kind: Kind, edit := false) {
-	dir := pane_cwd(focused.pane) if focused != nil else ""
+	dir := pane_cwd(focused.pane) if focused != nil else start_dir
 	next_num += 1
 	w := new(Node)
 	w.kind, w.num = .Window, next_num
@@ -330,6 +332,7 @@ keys :: proc() {
 	if finder.open do return // its typing is its own
 	if ui.shortcut(.O) || overview && (ui.key_pressed(.escape) || ui.key_pressed(.enter)) do toggle_overview()
 	if ui.shortcut(.N) do open_window(top_level(focused), .Row)
+	if ui.shortcut(.N, {ui.PRIMARY, .Shift}) do new_instance() // another Panes, see dock.odin
 	// ⌘+ (with or without Shift: the key is =), ⌘- and ⌘0 size the text of
 	// every terminal. Windows stay 100 columns wide, so the strip grows with it.
 	if ui.shortcut(.equals) || ui.shortcut(.equals, {ui.PRIMARY, .Shift}) do mono.size = min(mono.size + 1, 32)
