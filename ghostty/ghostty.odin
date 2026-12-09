@@ -158,6 +158,26 @@ Gesture_Autoscroll :: enum i32 { None, Up, Down }
 // below it asks for autoscroll.
 Gesture_Geometry :: struct { columns, cell_width, padding_left, screen_height: u32 }
 
+// Search: a needle looked for in the active area and the scrollback of both
+// screens, a bounded piece of work at a time. Matches are selections.
+Search :: distinct rawptr
+
+Search_Status :: enum i32 { Running, Feed_Required, Complete } // Feed_Required: search_feed, then tick again
+Search_Scroll :: enum i32 { If_Needed, None } // what select_next and _prev do to the viewport
+
+// Selected_Index counts from the newest match, at the bottom, up.
+// Viewport_Matches: those on the pages under the viewport, as of the last feed.
+Search_Data :: enum i32 {
+	Invalid, Status, Needle, Total_Matches, Selected_Index, Selected_Match, Matches,
+	Viewport_Matches, Select_Scroll,
+}
+
+// Needle: a ^String, copied; empty clears it. ASCII letters match either case.
+Search_Option :: enum i32 { Invalid = 0, Needle = 1, Select_Scroll = 4 }
+
+// ptr nil and cap 0 asks for the size: Out_Of_Space, with it in len.
+Selection_Buffer :: struct { ptr: [^]Selection, cap, len: uint }
+
 Formatter :: distinct rawptr
 
 // Plain text by default; Unwrap and Trim both on give what Ghostty copies.
@@ -277,6 +297,18 @@ foreign lib {
 	terminal_vt_write        :: proc(t: Terminal, data: [^]u8, len: uint) ---
 	terminal_scroll_viewport :: proc(t: Terminal, behavior: Scroll_Viewport) -> Result ---
 	terminal_grid_ref        :: proc(t: Terminal, point: Point, out: ^Grid_Ref) -> Result ---
+	// No_Value when the cell is not in that coordinate system (scrolled out of the viewport, say).
+	terminal_point_from_grid_ref :: proc(t: Terminal, ref: ^Grid_Ref, tag: Point_Tag, out: ^Point_Coordinate) -> Result ---
+
+	// A search borrows its terminal; either can be freed first.
+	search_new         :: proc(allocator: ^Allocator, out: ^Search, t: Terminal) -> Result ---
+	search_free        :: proc(s: Search) ---
+	search_feed        :: proc(s: Search) -> Result --- // reads the terminal: what changed, and the next piece of scrollback
+	search_tick        :: proc(s: Search, out_status: ^Search_Status) -> Result --- // works on what was fed
+	search_select_next :: proc(s: Search) -> Result --- // the next older match, wrapping; scrolls to it. No_Value: none
+	search_select_prev :: proc(s: Search) -> Result --- // the next newer one
+	search_set         :: proc(s: Search, option: Search_Option, value: rawptr) -> Result ---
+	search_get         :: proc(s: Search, data: Search_Data, out: rawptr) -> Result ---
 
 	// The selection a gesture makes is not the terminal's until it is set as
 	// its Selection option. Release events never make one (No_Value).

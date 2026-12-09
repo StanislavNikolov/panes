@@ -354,6 +354,13 @@ keys :: proc() {
 
 	// The rest of the typing goes to the focused pane.
 	if overview || focused == nil do return
+	if ui.shortcut(.F) do pane_find(focused.pane)
+	if ui.shortcut(.G) do pane_find_step(focused.pane, 1)
+	if ui.shortcut(.G, {ui.PRIMARY, .Shift}) do pane_find_step(focused.pane, -1)
+	if t, ok := focused.pane.(^Term); ok && t.find.open && t.find.typing { // its find bar's, ⌘V and all
+		term_find_keys(t)
+		return
+	}
 	if ui.shortcut(.C) do if text := pane_copy(focused.pane); text != "" do toast_copied(text)
 	if ui.shortcut(.V) do pane_paste(focused.pane, transmute([]u8)glass.clipboard_get(context.temp_allocator)) // a fresh copy: it may be changed
 	pane_keys(focused.pane)

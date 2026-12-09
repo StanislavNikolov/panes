@@ -66,6 +66,7 @@ pane_draw :: proc(p: Pane, body: ui.Rect, z, radius: f32, focused, pressed: bool
 		term_mouse(v, body, z, pressed)
 		ui.push_clip(body)
 		term_draw(v, body, z, radius, focused)
+		find_bar(v, body, z, focused)
 		ui.pop_clip()
 	case ^Editor:
 		ui.push_clip(body)

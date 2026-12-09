@@ -56,6 +56,8 @@ Term :: struct {
 	drag_at:   [2]f32, // the pointer at the last drag event
 	tick_at:   f64,    // the last autoscroll tick
 
+	find: Find, // ⌘F, see find.odin
+
 	// The copy of the screen it is drawn from.
 	stale:  bool,    // the terminal changed since the copy was made
 	cols:   int,
@@ -174,6 +176,7 @@ term_free :: proc(t: ^Term) {
 	gt.render_state_free(t.rs)
 	gt.render_state_free(t.below)
 	gt.selection_gesture_free(t.gesture, t.vt)
+	term_find_free(t)
 	gt.terminal_free(t.vt)
 	delete(t.grid)
 	for &l in t.lines do line_free(&l)
@@ -402,6 +405,7 @@ term_paste :: proc(t: ^Term, data: []u8) {
 // pressed: the button went down on it this frame.
 term_mouse :: proc(t: ^Term, body: ui.Rect, z: f32, pressed: bool) {
 	t.body, t.z = body, z // for the wheel
+	if pressed do t.find.typing = false // the keys go to the shell again
 	if !pressed && !t.selecting do return
 	s := ui.ctx.scale
 	p := (ui.ctx.mouse - {body.x, body.y}) / z // points from the surface's corner
@@ -683,6 +687,7 @@ line_free :: proc(l: ^Line) { delete(l.bgs); delete(l.runs); delete(l.text) }
 term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 	settle(t)
 	term_sync(t)
+	term_find_update(t)
 	th := &ui.ctx.theme
 	colors, cursor := &t.colors, &t.cursor
 	ui.draw_box(body, color(colors.background), {0, 0, radius, radius})
@@ -723,6 +728,9 @@ term_draw :: proc(t: ^Term, body: ui.Rect, z, radius: f32, focused: bool) {
 			ui.draw_box(r, color(b.color), corners)
 		}
 		if s, ok := l.sel.?; ok do ui.draw_rect({o.x + f32(s[0]) * cw, ry, f32(s[1] - s[0] + 1) * cw, lh}, sel_color)
+		for h in t.find.hits do if int(h.y) == y { // under the text too, and the chosen one on top of its own
+			ui.draw_rect({o.x + f32(h.x0) * cw, ry, f32(h.x1 - h.x0 + 1) * cw, lh}, ui.alpha(th.warning, 0.55 if h.chosen else 0.28))
+		}
 		for r in l.runs {
 			cx := o.x + f32(r.x) * cw
 			fc := ui.alpha(color(r.color), 0.6) if .Faint in r.flags else color(r.color)
